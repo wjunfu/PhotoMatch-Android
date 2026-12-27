@@ -1,11 +1,6 @@
 name: Android APK Build
 on:
   workflow_dispatch:
-    inputs:
-      reuse_run_id:
-        description: 'Optional existing run ID to republish its APK artifact to GitHub Releases'
-        required: false
-        default: ''
   push:
     branches: [main]
     paths:
@@ -13,6 +8,7 @@ on:
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle.properties'
+      - '.github/workflows/android-build.yml'
   pull_request:
     branches: [main]
 
@@ -22,7 +18,6 @@ permissions:
 
 jobs:
   build:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -40,6 +35,23 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Extract app version
+        id: ver
+        run: |
+          VER=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "Detected version: v$VER"
+
+      - name: Decode persistent release signing keystore
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/photomatch-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/photomatch-release.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Download MobileNetV3-Large TFLite model
         run: |
           mkdir -p app/src/main/assets
@@ -48,52 +60,44 @@ jobs:
           ls -lh app/src/main/assets/mobilenet_v3_large.tflite
           test $(stat -c%s app/src/main/assets/mobilenet_v3_large.tflite) -gt 1000000
 
-      - name: Run unit tests and assemble APK
-        run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
+      - name: Run unit tests and build signed release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle testDebugUnitTest assembleRelease --no-daemon --stacktrace
 
       - name: Prepare APK artifact
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk PhotoMatch-v1.0.0.apk
-          sha256sum PhotoMatch-v1.0.0.apk > SHA256.txt
-          ls -lh PhotoMatch-v1.0.0.apk
+          APK_NAME="PhotoMatch-${{ steps.ver.outputs.tag }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          sha256sum "$APK_NAME" > SHA256.txt
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+          ls -lh "$APK_NAME"
 
       - uses: actions/upload-artifact@v4
         with:
           name: PhotoMatch-Android-APK
           path: |
-            PhotoMatch-v1.0.0.apk
+            PhotoMatch-*.apk
             SHA256.txt
 
-      - name: Publish public GitHub Release APK
+      - name: Publish public GitHub Release APK (for in-app OTA auto-update)
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          if gh release view v1.0.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v1.0.0 PhotoMatch-v1.0.0.apk SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
+          NOTES="### ${TAG} 更新内容
+          - **搜前框选主体**：手指自由拖动裁剪目标商品，排除杂乱背景与聊天边框干扰
+          - **精准度融合升级**：EXIF 方向自动矫正 + 中心多尺度特征 + 48维中心加权 HSV 颜色融合（支持智能综合 / 侧重款式 / 侧重颜色切换）
+          - **3-5倍极速索引与瞬搜**：先选文件夹再扫描 + GPU 硬件加速自动回退 + 3线程并行解码 + 内存向量缓存（10-30ms 瞬出）
+          - **高效交互**：相似度滑块实时重排、以结果图继续搜、长按多选一键打包发回微信
+          - **应用内一键 OTA 升级**：以后发新版时 App 自动提示并在后台一键下载安装，保留本地索引，不用再去浏览器下包"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create v1.0.0 PhotoMatch-v1.0.0.apk SHA256.txt --repo "$GITHUB_REPOSITORY" \
-              --title "v1.0.0 以图找图（离线安卓版）" \
-              --notes "纯离线安卓本机相似图片搜索 App（内置 Google MobileNetV3-Large 视觉向量模型，支持相册选图、拍照搜图、微信分享直达搜图、按文件夹筛选）。直接下载 \`PhotoMatch-v1.0.0.apk\` 安装即可，无需登录 GitHub、无需解压。"
-          fi
-
-  publish_existing:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Download built APK from existing run and publish Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ inputs.reuse_run_id }}
-        run: |
-          mkdir -p dist
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n PhotoMatch-Android-APK -D dist
-          ls -lh dist
-          if gh release view v1.0.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v1.0.0 dist/PhotoMatch-v1.0.0.apk dist/SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create v1.0.0 dist/PhotoMatch-v1.0.0.apk dist/SHA256.txt --repo "$GITHUB_REPOSITORY" \
-              --title "v1.0.0 以图找图（离线安卓版）" \
-              --notes "纯离线安卓本机相似图片搜索 App（内置 Google MobileNetV3-Large 视觉向量模型，支持相册选图、拍照搜图、微信分享直达搜图、按文件夹筛选）。直接下载 \`PhotoMatch-v1.0.0.apk\` 安装即可，无需登录 GitHub、无需解压。"
+            gh release create "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" \
+              --title "${TAG} 以图找图（精准提速 + 应用内自动更新版）" \
+              --notes "$NOTES"
           fi

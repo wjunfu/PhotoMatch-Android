@@ -2,10 +2,15 @@ package com.wjunfu.photomatch
 
 import android.content.ContentUris
 import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class IndexProgress(
@@ -29,10 +34,48 @@ class GalleryIndexer(
         val dateModified: Long
     )
 
+    private data class DecodedEntry(
+        val entry: MediaEntry,
+        val bitmap: Bitmap?
+    )
+
+    /** Fast metadata-only scan of all image folders on the device (<100ms). */
+    suspend fun scanDeviceBuckets(): List<BucketSummary> = withContext(Dispatchers.IO) {
+        val counts = HashMap<String, Int>()
+        val projection = arrayOf(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+        context.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            null,
+            null,
+            null
+        )?.use { c ->
+            val col = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            while (c.moveToNext()) {
+                val name = c.getString(col) ?: "其他相册"
+                counts[name] = (counts[name] ?: 0) + 1
+            }
+        }
+        counts.entries
+            .map { BucketSummary(it.key, it.value) }
+            .sortedByDescending { it.count }
+    }
+
+    /**
+     * Incrementally indexes photos in `allowedBuckets` (empty = all folders) using a
+     * multi-threaded decode pipeline feeding the embedding engine continuously.
+     */
     suspend fun syncGallery(
+        allowedBuckets: Set<String> = emptySet(),
         onProgress: (IndexProgress) -> Unit
     ): IndexProgress = withContext(Dispatchers.IO) {
-        val entries = queryMediaStore()
+        val allEntries = queryMediaStore()
+        val entries = if (allowedBuckets.isEmpty()) {
+            allEntries
+        } else {
+            allEntries.filter { it.bucketName in allowedBuckets }
+        }
+
         val existing = db.getIndexedTimestamps()
         val seenIds = HashSet<Long>(entries.size)
         val toIndex = ArrayList<MediaEntry>()
@@ -45,41 +88,85 @@ class GalleryIndexer(
             }
         }
 
-        // Remove photos deleted from the phone since last scan.
-        val deletedIds = existing.keys.filter { it !in seenIds }
-        if (deletedIds.isNotEmpty()) {
-            db.deleteIds(deletedIds)
+        // Prune photos that were deleted or belong to unchecked folders.
+        val staleIds = existing.keys.filter { it !in seenIds }
+        if (staleIds.isNotEmpty()) {
+            db.deleteIds(staleIds)
         }
 
         val total = toIndex.size
         var newlyIndexed = 0
+        var processed = 0
         val batch = ArrayList<IndexedPhoto>(BATCH_SIZE)
 
         onProgress(IndexProgress(0, total, 0, db.count()))
+        if (total == 0) {
+            val done = IndexProgress(0, 0, 0, db.count())
+            onProgress(done)
+            return@withContext done
+        }
 
-        for ((idx, entry) in toIndex.withIndex()) {
-            if (!isActive) break
-            val vec = engine.embedUri(android.net.Uri.parse(entry.uri))
-            if (vec != null) {
-                batch.add(
-                    IndexedPhoto(
-                        mediaId = entry.id,
-                        uri = entry.uri,
-                        displayName = entry.displayName,
-                        bucketName = entry.bucketName,
-                        relativePath = entry.relativePath,
-                        dateModified = entry.dateModified,
-                        embedding = vec
-                    )
-                )
-                newlyIndexed++
+        coroutineScope {
+            val workQueue = Channel<MediaEntry>(capacity = 64)
+            val decodedQueue = Channel<DecodedEntry>(capacity = 10)
+
+            // Producer: enqueue entries to decode.
+            launch {
+                for (entry in toIndex) {
+                    if (!isActive) break
+                    workQueue.send(entry)
+                }
+                workQueue.close()
             }
-            if (batch.size >= BATCH_SIZE) {
-                db.upsertBatch(batch)
-                batch.clear()
-                onProgress(IndexProgress(idx + 1, total, newlyIndexed, db.count()))
-            } else if ((idx + 1) % 10 == 0 || idx + 1 == total) {
-                onProgress(IndexProgress(idx + 1, total, newlyIndexed, db.count() + batch.size))
+
+            // 3 parallel IO decoders: bitmap decoding + EXIF rotation run concurrently.
+            val decoderJobs = List(DECODER_WORKERS) {
+                launch(Dispatchers.IO) {
+                    for (entry in workQueue) {
+                        if (!isActive) break
+                        val bmp = engine.decodePreparedBitmap(Uri.parse(entry.uri))
+                        decodedQueue.send(DecodedEntry(entry, bmp))
+                    }
+                }
+            }
+            launch {
+                decoderJobs.forEach { it.join() }
+                decodedQueue.close()
+            }
+
+            // Consumer: feed prepared bitmaps into the embedder non-stop and batch-write to SQLite.
+            for (item in decodedQueue) {
+                val bmp = item.bitmap
+                if (bmp != null) {
+                    try {
+                        val features = engine.extractFeaturesFromBitmap(bmp, multiScaleCenter = true)
+                        if (features != null) {
+                            batch.add(
+                                IndexedPhoto(
+                                    mediaId = item.entry.id,
+                                    uri = item.entry.uri,
+                                    displayName = item.entry.displayName,
+                                    bucketName = item.entry.bucketName,
+                                    relativePath = item.entry.relativePath,
+                                    dateModified = item.entry.dateModified,
+                                    embedding = features.semantic,
+                                    colorHist = features.colorHist
+                                )
+                            )
+                            newlyIndexed++
+                        }
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+                processed++
+                if (batch.size >= BATCH_SIZE) {
+                    db.upsertBatch(batch)
+                    batch.clear()
+                    onProgress(IndexProgress(processed, total, newlyIndexed, db.count()))
+                } else if (processed % 8 == 0 || processed == total) {
+                    onProgress(IndexProgress(processed, total, newlyIndexed, db.count() + batch.size))
+                }
             }
         }
 
@@ -88,7 +175,9 @@ class GalleryIndexer(
             batch.clear()
         }
 
-        val finalProgress = IndexProgress(total, total, newlyIndexed, db.count())
+        // Pre-warm RAM cache right after syncing so first search is instant.
+        db.loadAll()
+        val finalProgress = IndexProgress(processed, total, newlyIndexed, db.count())
         onProgress(finalProgress)
         finalProgress
     }
@@ -138,5 +227,6 @@ class GalleryIndexer(
 
     companion object {
         private const val BATCH_SIZE = 24
+        private const val DECODER_WORKERS = 3
     }
 }

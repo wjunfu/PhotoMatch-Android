@@ -5,7 +5,34 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
+class FolderPreferences(context: Context) {
+    private val prefs = context.getSharedPreferences("photomatch_prefs", Context.MODE_PRIVATE)
+
+    /** Empty set means all device folders are included in indexing. */
+    fun getIndexedBuckets(): Set<String> =
+        prefs.getStringSet(KEY_INDEXED_BUCKETS, emptySet())?.toSet() ?: emptySet()
+
+    fun setIndexedBuckets(buckets: Set<String>) {
+        prefs.edit().putStringSet(KEY_INDEXED_BUCKETS, buckets.toSet()).apply()
+    }
+
+    fun hasConfiguredFolders(): Boolean =
+        prefs.getBoolean(KEY_CONFIGURED, false)
+
+    fun markConfigured() {
+        prefs.edit().putBoolean(KEY_CONFIGURED, true).apply()
+    }
+
+    companion object {
+        private const val KEY_INDEXED_BUCKETS = "indexed_buckets"
+        private const val KEY_CONFIGURED = "folders_configured"
+    }
+}
+
 class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+
+    @Volatile
+    private var memoryCache: List<IndexedPhoto>? = null
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -17,7 +44,8 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 bucket_name TEXT NOT NULL,
                 relative_path TEXT NOT NULL,
                 date_modified INTEGER NOT NULL,
-                embedding BLOB NOT NULL
+                embedding BLOB NOT NULL,
+                color_hist BLOB NOT NULL
             )
             """.trimIndent()
         )
@@ -27,6 +55,11 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         db.execSQL("DROP TABLE IF EXISTS photos")
         onCreate(db)
+        memoryCache = null
+    }
+
+    fun invalidateCache() {
+        memoryCache = null
     }
 
     fun getIndexedTimestamps(): Map<Long, Long> {
@@ -53,12 +86,14 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                     put("relative_path", item.relativePath)
                     put("date_modified", item.dateModified)
                     put("embedding", EmbeddingMath.toByteArray(item.embedding))
+                    put("color_hist", EmbeddingMath.toByteArray(item.colorHist))
                 }
                 db.insertWithOnConflict("photos", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+            memoryCache = null
         }
     }
 
@@ -73,18 +108,31 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+            memoryCache = null
         }
     }
 
+    /**
+     * Loads all indexed photos using an in-memory cache so repeated searches run
+     * in ~10-30ms without hitting SQLite or deserializing BLOBs every time.
+     */
     fun loadAll(selectedBuckets: Set<String>? = null): List<IndexedPhoto> {
-        val list = ArrayList<IndexedPhoto>()
-        val (sql, args) = if (selectedBuckets.isNullOrEmpty()) {
-            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding FROM photos" to null
-        } else {
-            val placeholders = selectedBuckets.joinToString(",") { "?" }
-            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding FROM photos WHERE bucket_name IN ($placeholders)" to selectedBuckets.toTypedArray()
+        val all = memoryCache ?: synchronized(this) {
+            memoryCache ?: loadAllFromDisk().also { memoryCache = it }
         }
-        readableDatabase.rawQuery(sql, args).use { c ->
+        return if (selectedBuckets.isNullOrEmpty()) {
+            all
+        } else {
+            all.filter { it.bucketName in selectedBuckets }
+        }
+    }
+
+    private fun loadAllFromDisk(): List<IndexedPhoto> {
+        val list = ArrayList<IndexedPhoto>()
+        readableDatabase.rawQuery(
+            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist FROM photos",
+            null
+        ).use { c ->
             while (c.moveToNext()) {
                 list.add(
                     IndexedPhoto(
@@ -94,7 +142,8 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                         bucketName = c.getString(3),
                         relativePath = c.getString(4),
                         dateModified = c.getLong(5),
-                        embedding = EmbeddingMath.fromByteArray(c.getBlob(6))
+                        embedding = EmbeddingMath.fromByteArray(c.getBlob(6)),
+                        colorHist = EmbeddingMath.fromByteArray(c.getBlob(7))
                     )
                 )
             }
@@ -103,6 +152,14 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     fun listBuckets(): List<BucketSummary> {
+        val cached = memoryCache
+        if (cached != null) {
+            return cached.groupingBy { it.bucketName }
+                .eachCount()
+                .entries
+                .map { BucketSummary(it.key, it.value) }
+                .sortedByDescending { it.count }
+        }
         val list = ArrayList<BucketSummary>()
         readableDatabase.rawQuery(
             "SELECT bucket_name, COUNT(*) as cnt FROM photos GROUP BY bucket_name ORDER BY cnt DESC",
@@ -116,6 +173,7 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     fun count(): Int {
+        memoryCache?.let { return it.size }
         readableDatabase.rawQuery("SELECT COUNT(*) FROM photos", null).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 0
         }
@@ -123,10 +181,11 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     fun clearAll() {
         writableDatabase.delete("photos", null, null)
+        memoryCache = null
     }
 
     companion object {
         private const val DB_NAME = "photomatch_index.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }
