@@ -55,76 +55,109 @@ class EmbeddingMathTest {
     }
 
     @Test
-    fun extractDinoFeaturesBuilds768dGlobalAnd64LocalPatches() {
+    fun extractDinoFeaturesBuildsFull256ForCandidateAndSalientForegroundForQuery() {
         val dim = EmbeddingMath.DINO_DIM
         val tokens = FloatArray(EmbeddingMath.DINO_TOKENS * dim)
-        // CLS token emphasizes dim 0
+        // CLS emphasizes dim 0 (the sofa)
         tokens[0] = 1f
-        // Center patches align with CLS (dim 0), border patches point to dim 1
+        // Center 6x6 product block points to dim 0; surrounding room/walls point to dim 1
         for (p in 0 until 256) {
             val r = p / 16
             val c = p % 16
             val base = (p + 1) * dim
-            if (r in 4..11 && c in 4..11) {
+            if (r in 5..10 && c in 5..10) {
                 tokens[base] = 1f
             } else {
                 tokens[base + 1] = 1f
             }
         }
-        val (globalVec, patchSet) = EmbeddingMath.extractDinoFeatures(tokens, buildLocalPatches = true)
+
+        val (globalVec, candPatches) = EmbeddingMath.extractDinoFeatures(
+            tokens,
+            buildLocalPatches = true,
+            foregroundOnlyForQuery = false
+        )
         assertEquals(EmbeddingMath.DINO_GLOBAL_DIM, globalVec.size)
-        val norm = sqrt(globalVec.sumOf { (it * it).toDouble() })
-        assertEquals(1.0, norm, 1e-4)
-        // Salient foreground patches (dim 0) should dominate the patch-pool half over background (dim 1)
-        assertTrue(globalVec[dim] > globalVec[dim + 1])
+        assertEquals(1.0, sqrt(globalVec.sumOf { (it * it).toDouble() }), 1e-4)
+        assertNotNull(candPatches)
+        assertEquals(256, candPatches!!.patches.size)
 
-        assertNotNull(patchSet)
-        assertEquals(64, patchSet!!.patches.size)
-        assertEquals(64, patchSet.weights.size)
-        assertEquals(1.0f, patchSet.weights.sum(), 1e-4f)
+        val (_, queryPatches) = EmbeddingMath.extractDinoFeatures(
+            tokens,
+            buildLocalPatches = true,
+            foregroundOnlyForQuery = true,
+            isManuallyCropped = false
+        )
+        assertNotNull(queryPatches)
+        assertTrue("query foreground patches should filter out background", queryPatches!!.patches.size <= 72)
+        assertEquals(1.0f, queryPatches.weights.sum(), 1e-4f)
+
+        // Auto foreground subject box should localize the centered 6x6 product tightly
+        val box = EmbeddingMath.detectForegroundSubjectBox(tokens)
+        assertNotNull("expected foreground subject bounding box", box)
+        assertTrue(box!!.left > 0.15f && box.right < 0.85f)
+        assertTrue(box.top > 0.15f && box.bottom < 0.85f)
     }
 
     @Test
-    fun localPatchSimilarityHandlesShiftedPartsAndAsymmetricCrops() {
-        val partA = EmbeddingMath.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
-        val partB = EmbeddingMath.l2Normalize(floatArrayOf(0f, 1f, 0f, 0f))
-        val bg = EmbeddingMath.l2Normalize(floatArrayOf(0f, 0f, 1f, 0f))
-        val other = EmbeddingMath.l2Normalize(floatArrayOf(0f, 0f, 0f, 1f))
+    fun objectPresencePrefersCoherentProductInClutteredRoomOverScatteredParts() {
+        val partTL = EmbeddingMath.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f, 0f))
+        val partTR = EmbeddingMath.l2Normalize(floatArrayOf(0f, 1f, 0f, 0f, 0f))
+        val partBL = EmbeddingMath.l2Normalize(floatArrayOf(0f, 0f, 1f, 0f, 0f))
+        val partBR = EmbeddingMath.l2Normalize(floatArrayOf(0f, 0f, 0f, 1f, 0f))
+        val wallBg = EmbeddingMath.l2Normalize(floatArrayOf(0f, 0f, 0f, 0f, 1f))
 
-        // Cropped query contains only product parts A & B
-        val queryCrop = PatchSet(
-            patches = arrayOf(partA, partB),
-            weights = floatArrayOf(0.5f, 0.5f)
-        )
-        // Showroom photo has parts B & A in swapped positions plus lots of wall background
-        val matchingRoom = PatchSet(
-            patches = arrayOf(bg, bg, partB, partA, bg, bg),
-            weights = floatArrayOf(0.15f, 0.15f, 0.2f, 0.2f, 0.15f, 0.15f)
-        )
-        val unrelatedRoom = PatchSet(
-            patches = arrayOf(bg, other, other, bg),
-            weights = floatArrayOf(0.25f, 0.25f, 0.25f, 0.25f)
+        // Query product is a contiguous 2x2 structure at rows [4..5], cols [4..5] on a 16x16 grid
+        val query = PatchSet(
+            patches = arrayOf(partTL, partTR, partBL, partBR),
+            weights = floatArrayOf(0.25f, 0.25f, 0.25f, 0.25f),
+            gridSize = 16,
+            rows = intArrayOf(4, 4, 5, 5),
+            cols = intArrayOf(4, 5, 4, 5)
         )
 
-        val simMatch = EmbeddingMath.computeLocalPatchSimilarity(queryCrop, matchingRoom, asymmetricForCrop = true)
-        val simOther = EmbeddingMath.computeLocalPatchSimilarity(queryCrop, unrelatedRoom, asymmetricForCrop = true)
-        assertTrue("expected shifted crop match ($simMatch) >> unrelated ($simOther)", simMatch > 0.85f && simMatch > simOther + 0.6f)
+        // Candidate A: Cluttered showroom (16x16 = mostly wallBg), with the EXACT same 2x2 product
+        // tucked cleanly into the bottom-right corner at rows [10..11], cols [11..12]
+        val coherentPatches = Array(256) { wallBg }
+        coherentPatches[10 * 16 + 11] = partTL
+        coherentPatches[10 * 16 + 12] = partTR
+        coherentPatches[11 * 16 + 11] = partBL
+        coherentPatches[11 * 16 + 12] = partBR
+        val coherentRoom = PatchSet(coherentPatches, FloatArray(256) { 1f / 256f }, gridSize = 16)
+
+        // Candidate B: False positive where the 4 textures appear SCATTERED in 4 opposite corners
+        val scatteredPatches = Array(256) { wallBg }
+        scatteredPatches[0 * 16 + 0] = partTL
+        scatteredPatches[0 * 16 + 15] = partTR
+        scatteredPatches[15 * 16 + 0] = partBL
+        scatteredPatches[15 * 16 + 15] = partBR
+        val scatteredRoom = PatchSet(scatteredPatches, FloatArray(256) { 1f / 256f }, gridSize = 16)
+
+        val resCoherent = EmbeddingMath.computeObjectPresenceMatch(query, coherentRoom)
+        val resScattered = EmbeddingMath.computeObjectPresenceMatch(query, scatteredRoom)
+
+        assertTrue(
+            "coherent geometry (${resCoherent.geometryScore}) should decisively beat scattered (${resScattered.geometryScore})",
+            resCoherent.geometryScore > resScattered.geometryScore + 0.45f
+        )
+        assertTrue(
+            "coherent cluttered showroom (${resCoherent.combinedScore}) must outrank scattered false match (${resScattered.combinedScore})",
+            resCoherent.combinedScore > resScattered.combinedScore + 0.15f
+        )
     }
 
     @Test
-    fun rankTopKSupportsFlipTtaAndExcludesSelf() {
+    fun rankTopKSupportsFlipTtaAutoSubjectViewsAndExcludesSelf() {
         val qOrig = EmbeddingMath.l2Normalize(floatArrayOf(1f, 0f, 0f))
         val qFlip = EmbeddingMath.l2Normalize(floatArrayOf(0f, 1f, 0f))
+        val qAutoSub = EmbeddingMath.l2Normalize(floatArrayOf(0f, 0f, 1f))
         val qCol = EmbeddingMath.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
         val items = listOf(
-            // Self photo should be excluded when excludeMediaId = 10
             IndexedPhoto(10, "u0", "self.jpg", "沙发", "", 1L, qOrig, qCol),
-            // Mirrored angle of the exact same sofa (matches qFlip!)
-            IndexedPhoto(2, "u2", "mirrored_same.jpg", "沙发", "", 3L, qFlip, qCol),
-            // Weak match
-            IndexedPhoto(1, "u1", "other.jpg", "沙发", "", 2L,
-                EmbeddingMath.l2Normalize(floatArrayOf(0.4f, 0.3f, 0.86f)),
-                EmbeddingMath.l2Normalize(floatArrayOf(0f, 1f, 0f, 0f)))
+            // Matches auto-zoomed subject embedding!
+            IndexedPhoto(3, "u3", "cluttered_same.jpg", "沙发", "", 4L, qAutoSub, qCol),
+            // Matches horizontal flip view!
+            IndexedPhoto(2, "u2", "mirrored_same.jpg", "沙发", "", 3L, qFlip, qCol)
         )
         val ranked = EmbeddingMath.rankTopK(
             query = qOrig,
@@ -133,20 +166,22 @@ class EmbeddingMathTest {
             minScore = 0.25f,
             queryColor = qCol,
             queryFlipped = qFlip,
-            mode = SearchMode.BALANCED,
+            extraQueryVectors = listOf(qAutoSub),
+            mode = SearchMode.SHAPE,
             excludeMediaId = 10L
         )
         assertEquals(2, ranked.size)
-        assertEquals(2L, ranked[0].photo.mediaId)
-        assertEquals(1.0f, ranked[0].score, 1e-4f)
-        assertTrue(ranked[0].score > ranked[1].score + 0.4f)
+        assertTrue(ranked.all { it.score >= 0.99f })
     }
 
     @Test
-    fun fuseRerankedScorePrioritizesLocalDetailsInShapeMode() {
-        val highLocal = EmbeddingMath.fuseRerankedScore(0.75f, 0.92f, 0.40f, hasColor = true, mode = SearchMode.SHAPE)
-        val lowLocal = EmbeddingMath.fuseRerankedScore(0.75f, 0.50f, 0.95f, hasColor = true, mode = SearchMode.SHAPE)
-        assertTrue("SHAPE mode should prefer local structural match ($highLocal) over color-only match ($lowLocal)", highLocal > lowLocal)
+    fun fuseRerankedScorePrioritizesObjectShapeInShapeMode() {
+        val highShape = EmbeddingMath.fuseRerankedScore(0.75f, 0.92f, 0.30f, hasColor = true, mode = SearchMode.SHAPE)
+        val wrongShapeSameColor = EmbeddingMath.fuseRerankedScore(0.75f, 0.50f, 0.98f, hasColor = true, mode = SearchMode.SHAPE)
+        assertTrue(
+            "SHAPE mode must strongly prefer matching shape ($highShape) over color-only match ($wrongShapeSameColor)",
+            highShape > wrongShapeSameColor + 0.18f
+        )
     }
 
     @Test
@@ -160,9 +195,9 @@ class EmbeddingMathTest {
 
     @Test
     fun compareSemVerHandlesTagsAndPatchVersions() {
-        assertTrue(EmbeddingMath.compareSemVer("v1.3.0", "1.2.0") > 0)
-        assertTrue(EmbeddingMath.compareSemVer("v1.1.1", "1.1.0") > 0)
-        assertEquals(0, EmbeddingMath.compareSemVer("v1.3.0", "1.3.0"))
-        assertTrue(EmbeddingMath.compareSemVer("v1.0.9", "1.1.0") < 0)
+        assertTrue(EmbeddingMath.compareSemVer("v1.4.0", "1.3.0") > 0)
+        assertTrue(EmbeddingMath.compareSemVer("v1.3.1", "1.3.0") > 0)
+        assertEquals(0, EmbeddingMath.compareSemVer("v1.4.0", "1.4.0"))
+        assertTrue(EmbeddingMath.compareSemVer("v1.2.9", "1.3.0") < 0)
     }
 }

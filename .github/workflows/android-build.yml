@@ -89,16 +89,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          NOTES="### ${TAG} DINOv2 视觉内核 + 局部精排大升级
-          - **换核 Meta DINOv2-Small（25MB INT8 离线 ONNX）**：彻底替换 MobileNetV3 通用分类模型，大幅提升实物商品（家具/沙发/材质/缝线/造型）同款识别率，且安装包体积更轻巧
-          - **局部 Patch 二阶段精排（借鉴 AMES / ELViS）**：一阶段 15ms 召回全局 CLS + 前景显著性池化特征，二阶段自动对比 64 块局部细节特征最大互匹配，专治换角度、拉近特写与杂乱背景干扰
-          - **保比例预处理 + 左右镜像 Flip-TTA**：宽图/框选商品不再拉伸变形，同时匹配原图与水平镜像视角（专治贵妃位左右反角拍摄）
-          - **排版精修**：修复大系统字号下按钮折行截断、微信提示条换行及顶栏省略号问题
-          - **升级说明**：更换全新 DINOv2 视觉引擎后，首次打开会引导重新建立高精度本地索引（可仅勾选产品目录加速重建）"
+          NOTES="### ${TAG} 外形优先 · 复杂实拍同款检出升级
+          - **默认「外形优先」作为第一基准**：外形与空间结构权重拉至 95%（色彩仅占 5% 辅助），彻底摆脱展厅灯光色偏干扰
+          - **免框选自动前景主体锁定**：基于 DINOv2 边缘对比显著性图自动定位产品外框，并补提放大特写特征进行多视角联合召回
+          - **复杂实拍 16×16 子目标检出 + 2D 几何拓扑验证**：二阶段扩大至 Top-32、分辨率提升至完整 256 块局部特征；采用非对称单向检出（多余墙面/地板/杂物零扣分）并验证相邻部件空间连贯性，把藏在复杂展厅图里的真同款精准揪出来
+          - **零重扫无损升级**：100% 复用 v1.3.0 的 DINOv2 本地索引库，升级后无需重新建库"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" \
-              --title "${TAG} 以图找图（DINOv2 局部精排高精准版）" \
+              --title "${TAG} 以图找图（外形优先 + 复杂实拍结构检出版）" \
               --notes "$NOTES"
           fi

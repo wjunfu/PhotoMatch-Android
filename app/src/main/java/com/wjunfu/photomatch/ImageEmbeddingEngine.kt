@@ -27,8 +27,11 @@ import kotlin.math.roundToInt
 
 /**
  * Offline Meta DINOv2-Small (ViT-S/14, per-channel QInt8 ONNX) visual retrieval engine
- * with aspect-ratio-preserving preprocessing, horizontal Flip-TTA, and Stage-2
- * spatial local Patch MaxSim re-ranking.
+ * focused on product appearance & shape detection inside cluttered phone photos:
+ * - Aspect-ratio-preserving preprocessing (official 256->224 & neutral-gray letterbox)
+ * - Automatic foreground subject localization & zoom-in for uncropped queries
+ * - Horizontal Flip-TTA for left/right mirrored product angles
+ * - Stage-2 Top-32 full 16x16 local Patch sub-object presence + 2D geometric coherence re-ranking
  */
 class ImageEmbeddingEngine(private val context: Context) : Closeable {
 
@@ -90,55 +93,146 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
     }
 
     /**
-     * Extracts DINOv2 global + local patch + Flip-TTA + HSV color features for a query image.
+     * Extracts DINOv2 query features with automatic foreground product localization:
+     * - If the user manually cropped a subject (`cropRect`), locks strictly onto that box
+     *   with neutral-gray letterboxing so proportions are never distorted.
+     * - If full-frame query, detects the foreground product bounding box from DINOv2's 16x16
+     *   salience map and (when significant background clutter is present) extracts an extra
+     *   zoomed-in product-only embedding + sharp foreground patch set automatically!
      */
     fun extractFeaturesFromUri(
         uri: Uri,
         cropRect: NormalizedCropRect? = null,
         forQuery: Boolean = true
     ): PhotoFeatures? {
-        val isCropped = cropRect != null && !cropRect.isFullFrame()
-        val maxEdge = if (isCropped) MAX_CROP_DECODE_EDGE else MAX_DECODE_EDGE
+        val isManuallyCropped = cropRect != null && !cropRect.isFullFrame()
+        val maxEdge = if (forQuery) MAX_CROP_DECODE_EDGE else MAX_DECODE_EDGE
         val prepared = decodePreparedBitmap(uri, maxEdge) ?: return null
         return try {
-            if (isCropped) {
+            if (isManuallyCropped) {
                 val cropped = cropBitmap(prepared, cropRect!!.normalized())
                 try {
                     extractFeaturesFromBitmap(
                         bitmap = cropped,
                         includeFlipTta = forQuery,
                         includeLocalPatches = forQuery,
-                        forceLetterbox = true
+                        forceLetterbox = true,
+                        isManuallyCropped = true
                     )
                 } finally {
                     if (cropped !== prepared) cropped.recycle()
                 }
             } else {
-                extractFeaturesFromBitmap(
-                    bitmap = prepared,
-                    includeFlipTta = forQuery,
-                    includeLocalPatches = forQuery,
-                    forceLetterbox = false
-                )
+                extractFullFrameQueryWithAutoSubject(prepared, forQuery = forQuery)
             }
         } finally {
             prepared.recycle()
         }
     }
 
+    private fun extractFullFrameQueryWithAutoSubject(prepared: Bitmap, forQuery: Boolean): PhotoFeatures? {
+        if (!forQuery) {
+            return extractFeaturesFromBitmap(
+                bitmap = prepared,
+                includeFlipTta = false,
+                includeLocalPatches = false,
+                forceLetterbox = false,
+                isManuallyCropped = false
+            )
+        }
+
+        val inputBmp = prepareDinoBitmap(prepared, forceLetterbox = false)
+        return try {
+            val pixels = IntArray(DINO_INPUT_SIZE * DINO_INPUT_SIZE)
+            inputBmp.getPixels(pixels, 0, DINO_INPUT_SIZE, 0, 0, DINO_INPUT_SIZE, DINO_INPUT_SIZE)
+
+            val rawTokens = runDinoInference(pixels) ?: return null
+            val (fullGlobal, fullPatches) = EmbeddingMath.extractDinoFeatures(
+                flatTokens = rawTokens,
+                buildLocalPatches = true,
+                foregroundOnlyForQuery = true,
+                isManuallyCropped = false
+            )
+            val fullColor = EmbeddingMath.computeHsvHistogram(pixels, DINO_INPUT_SIZE, DINO_INPUT_SIZE)
+
+            val flippedPixels = flipPixelsHorizontal(pixels, DINO_INPUT_SIZE, DINO_INPUT_SIZE)
+            val rawFlipTokens = runDinoInference(flippedPixels)
+            var fullFlippedGlobal: FloatArray? = null
+            var fullFlippedPatches: PatchSet? = null
+            if (rawFlipTokens != null) {
+                val (fg, fp) = EmbeddingMath.extractDinoFeatures(
+                    flatTokens = rawFlipTokens,
+                    buildLocalPatches = true,
+                    foregroundOnlyForQuery = true,
+                    isManuallyCropped = false
+                )
+                fullFlippedGlobal = fg
+                fullFlippedPatches = fp
+            }
+
+            // Auto-detect main foreground product box inside cluttered full-frame query
+            val autoBox = EmbeddingMath.detectForegroundSubjectBox(rawTokens)
+            var autoSubGlobal: FloatArray? = null
+            var autoSubFlipGlobal: FloatArray? = null
+            var bestLocalPatches = fullPatches
+            var bestFlippedPatches = fullFlippedPatches
+            var bestColor = fullColor
+
+            if (autoBox != null) {
+                val subBmp = cropBitmap(prepared, autoBox)
+                try {
+                    val subFeatures = extractFeaturesFromBitmap(
+                        bitmap = subBmp,
+                        includeFlipTta = true,
+                        includeLocalPatches = true,
+                        forceLetterbox = true,
+                        isManuallyCropped = true
+                    )
+                    if (subFeatures != null) {
+                        autoSubGlobal = subFeatures.semantic
+                        autoSubFlipGlobal = subFeatures.flippedSemantic
+                        if (subFeatures.localPatches != null) {
+                            bestLocalPatches = subFeatures.localPatches
+                            bestFlippedPatches = subFeatures.flippedLocalPatches
+                        }
+                        if (subFeatures.colorHist.isNotEmpty()) {
+                            bestColor = subFeatures.colorHist
+                        }
+                    }
+                } finally {
+                    if (subBmp !== prepared) subBmp.recycle()
+                }
+            }
+
+            PhotoFeatures(
+                semantic = fullGlobal,
+                colorHist = bestColor,
+                flippedSemantic = fullFlippedGlobal,
+                autoSubjectSemantic = autoSubGlobal,
+                autoSubjectFlippedSemantic = autoSubFlipGlobal,
+                autoDetectedBox = autoBox,
+                localPatches = bestLocalPatches,
+                flippedLocalPatches = bestFlippedPatches
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (inputBmp !== prepared) inputBmp.recycle()
+        }
+    }
+
     /**
      * Extracts DINOv2 features from an already-decoded Bitmap.
-     * - During gallery indexing (`includeFlipTta = false, includeLocalPatches = false`):
-     *   runs a SINGLE fast ONNX pass producing 768-d [CLS || SalientPatchPool] + 48-d HSV.
-     * - During query search (`includeFlipTta = true, includeLocalPatches = true`):
-     *   also extracts the horizontally mirrored view (Flip-TTA) and 64-region PatchSets
-     *   so mirrored product angles (e.g. left/right chaise sofas) and local detail re-ranking work seamlessly.
+     * During gallery indexing (`includeFlipTta = false, includeLocalPatches = false`):
+     * runs a SINGLE fast ONNX pass producing 768-d [CLS || SalientPatchPool] + 48-d HSV
+     * (100% compatible with DB_VERSION = 3).
      */
     fun extractFeaturesFromBitmap(
         bitmap: Bitmap,
         includeFlipTta: Boolean = false,
         includeLocalPatches: Boolean = false,
-        forceLetterbox: Boolean = false
+        forceLetterbox: Boolean = false,
+        isManuallyCropped: Boolean = false
     ): PhotoFeatures? {
         val prepared = prepareDinoBitmap(bitmap, forceLetterbox = forceLetterbox)
         return try {
@@ -148,7 +242,9 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
             val rawTokens = runDinoInference(pixels) ?: return null
             val (globalVec, localPatches) = EmbeddingMath.extractDinoFeatures(
                 flatTokens = rawTokens,
-                buildLocalPatches = includeLocalPatches
+                buildLocalPatches = includeLocalPatches,
+                foregroundOnlyForQuery = includeLocalPatches,
+                isManuallyCropped = isManuallyCropped
             )
             val colorHist = EmbeddingMath.computeHsvHistogram(pixels, DINO_INPUT_SIZE, DINO_INPUT_SIZE)
 
@@ -160,7 +256,9 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
                 if (rawFlipTokens != null) {
                     val (fg, fp) = EmbeddingMath.extractDinoFeatures(
                         flatTokens = rawFlipTokens,
-                        buildLocalPatches = includeLocalPatches
+                        buildLocalPatches = includeLocalPatches,
+                        foregroundOnlyForQuery = includeLocalPatches,
+                        isManuallyCropped = isManuallyCropped
                     )
                     flippedGlobal = fg
                     flippedPatches = fp
@@ -184,15 +282,13 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
     }
 
     /**
-     * Stage-2 AMES/ELViS-style Local Patch Re-ranking over the top Stage-1 candidates.
-     * Uses parallel bitmap decoding + single-pass DINOv2 local 8x8 PatchSet extraction,
-     * matching both original and horizontally flipped query patches against each candidate.
+     * Stage-2 Cluttered-Scene Object Presence + 2D Geometric Coherence Re-ranking
+     * over the top 32 Stage-1 candidates using full 16x16 (256-patch) DINOv2 spatial maps.
      */
     suspend fun rerankTopMatches(
         queryFeatures: PhotoFeatures,
         initialMatches: List<SearchMatch>,
         mode: SearchMode,
-        isCroppedQuery: Boolean,
         rerankLimit: Int = STAGE2_RERANK_LIMIT
     ): List<SearchMatch> = withContext(Dispatchers.IO) {
         val qPatches = queryFeatures.localPatches ?: return@withContext initialMatches
@@ -240,7 +336,7 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
                     continue
                 }
                 val candPatches = try {
-                    extractLocalPatchesOnly(bmp)
+                    extractFullCandidatePatches(bmp)
                 } finally {
                     bmp.recycle()
                 }
@@ -248,25 +344,23 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
                     rerankedHead.add(match)
                     continue
                 }
-                val simOrig = EmbeddingMath.computeLocalPatchSimilarity(
+                val resOrig = EmbeddingMath.computeObjectPresenceMatch(
                     query = qPatches,
-                    candidate = candPatches,
-                    asymmetricForCrop = isCroppedQuery
+                    candidate = candPatches
                 )
-                val simFlip = if (qFlipPatches != null) {
-                    EmbeddingMath.computeLocalPatchSimilarity(
+                val resFlip = if (qFlipPatches != null) {
+                    EmbeddingMath.computeObjectPresenceMatch(
                         query = qFlipPatches,
-                        candidate = candPatches,
-                        asymmetricForCrop = isCroppedQuery
+                        candidate = candPatches
                     )
                 } else {
-                    0f
+                    LocalMatchResult(0f, 0f, 0f)
                 }
-                val bestLocal = max(simOrig, simFlip)
+                val bestLocal = if (resFlip.combinedScore > resOrig.combinedScore) resFlip else resOrig
                 val hasColor = queryFeatures.colorHist.isNotEmpty() && match.photo.colorHist.isNotEmpty()
                 val fused = EmbeddingMath.fuseRerankedScore(
                     semanticScore = match.semanticScore,
-                    localPatchScore = bestLocal,
+                    localPatchScore = bestLocal.combinedScore,
                     colorScore = match.colorScore,
                     hasColor = hasColor,
                     mode = mode
@@ -274,7 +368,8 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
                 rerankedHead.add(
                     match.copy(
                         score = fused,
-                        localScore = bestLocal,
+                        localScore = bestLocal.presenceScore,
+                        geometryScore = bestLocal.geometryScore,
                         isReranked = true
                     )
                 )
@@ -288,15 +383,19 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
         combined
     }
 
-    private fun extractLocalPatchesOnly(bitmap: Bitmap): PatchSet? {
-        val prepared = prepareDinoBitmap(bitmap, forceLetterbox = false)
+    private fun extractFullCandidatePatches(bitmap: Bitmap): PatchSet? {
+        // Use aspect-preserving letterbox for wide/tall showroom photos so objects near edges
+        // are NEVER cropped out before Stage-2 sub-object presence matching!
+        val prepared = prepareDinoBitmap(bitmap, forceLetterbox = true)
         return try {
             val pixels = IntArray(DINO_INPUT_SIZE * DINO_INPUT_SIZE)
             prepared.getPixels(pixels, 0, DINO_INPUT_SIZE, 0, 0, DINO_INPUT_SIZE, DINO_INPUT_SIZE)
             val rawTokens = runDinoInference(pixels) ?: return null
             EmbeddingMath.extractDinoFeatures(
                 flatTokens = rawTokens,
-                buildLocalPatches = true
+                buildLocalPatches = true,
+                foregroundOnlyForQuery = false,
+                isManuallyCropped = false
             ).second
         } catch (_: Throwable) {
             null
@@ -337,9 +436,10 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
 
     /**
      * Aspect-ratio-preserving preprocessing to exact 224x224:
-     * - For cropped subjects or wide/tall product photos (aspect ratio > 1.55), letterboxes
-     *   onto neutral ImageNet-mean gray RGB(124, 116, 104) so products are NEVER squished.
-     * - For standard camera aspect ratios (4:3, 3:2, 1:1), applies Meta's official DINOv2
+     * - For cropped subjects, Stage-2 cluttered scenes, or wide/tall photos (aspect > 1.55),
+     *   letterboxes onto neutral ImageNet-mean gray RGB(124, 116, 104) so zero edges are lost
+     *   and product geometry is never distorted.
+     * - For standard camera aspect ratios during indexing, applies Meta's official DINOv2
      *   transform: Resize(shortest_edge = 256) -> CenterCrop(224x224).
      */
     private fun prepareDinoBitmap(src: Bitmap, forceLetterbox: Boolean): Bitmap {
@@ -354,7 +454,6 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
             val scaled = Bitmap.createScaledBitmap(src, tw, th, true)
             val canvasBmp = Bitmap.createBitmap(DINO_INPUT_SIZE, DINO_INPUT_SIZE, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(canvasBmp)
-            // Neutral ImageNet RGB mean (0.485, 0.456, 0.406) -> normalizes to 0.0
             canvas.drawColor(Color.rgb(124, 116, 104))
             val left = (DINO_INPUT_SIZE - tw) / 2f
             val top = (DINO_INPUT_SIZE - th) / 2f
@@ -478,7 +577,7 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
         private const val DINO_RESIZE_SHORTEST = 256
         private const val MAX_DECODE_EDGE = 320
         private const val MAX_CROP_DECODE_EDGE = 768
-        const val STAGE2_RERANK_LIMIT = 20
+        const val STAGE2_RERANK_LIMIT = 32
 
         private const val INV_255 = 1f / 255f
         private const val MEAN_R = 0.485f

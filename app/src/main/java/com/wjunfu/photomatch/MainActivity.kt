@@ -209,7 +209,7 @@ private fun PhotoMatchScreen(
     var queryExcludeId by remember { mutableStateOf<Long?>(null) }
     var showCropDialog by remember { mutableStateOf(false) }
 
-    var searchMode by remember { mutableStateOf(SearchMode.BALANCED) }
+    var searchMode by remember { mutableStateOf(SearchMode.SHAPE) }
     var minScoreThreshold by remember { mutableFloatStateOf(0.28f) }
     var isSearching by remember { mutableStateOf(false) }
     var isReranking by remember { mutableStateOf(false) }
@@ -260,13 +260,13 @@ private fun PhotoMatchScreen(
         filterBuckets: Set<String> = selectedFilterBuckets,
         mode: SearchMode = searchMode,
         minScore: Float = minScoreThreshold,
-        excludeId: Long? = queryExcludeId,
-        crop: NormalizedCropRect = queryCrop
+        excludeId: Long? = queryExcludeId
     ) {
         activeSearchJob?.cancel()
         activeSearchJob = scope.launch {
             isReranking = false
             val t0 = System.currentTimeMillis()
+            val extraViews = listOfNotNull(features.autoSubjectSemantic, features.autoSubjectFlippedSemantic)
             val (matches, err) = withContext(Dispatchers.IO) {
                 val candidates = db.loadAll(filterBuckets.ifEmpty { null })
                 if (candidates.isEmpty()) {
@@ -275,10 +275,11 @@ private fun PhotoMatchScreen(
                     EmbeddingMath.rankTopK(
                         query = features.semantic,
                         candidates = candidates,
-                        topK = 36,
+                        topK = 48,
                         minScore = minScore,
                         queryColor = features.colorHist,
                         queryFlipped = features.flippedSemantic,
+                        extraQueryVectors = extraViews,
                         mode = mode,
                         excludeMediaId = excludeId
                     ) to null
@@ -289,14 +290,13 @@ private fun PhotoMatchScreen(
             multiSelectedIds = emptySet()
             err?.let { showToast(it) }
 
-            // Stage-2: AMES/ELViS-style Local Patch MaxSim Re-ranking over Top-20
+            // Stage-2: Full 16x16 Object Presence + 2D Geometric Coherence Re-ranking over Top-32
             if (features.localPatches != null && matches.size > 1) {
                 isReranking = true
                 val refined = engine.rerankTopMatches(
                     queryFeatures = features,
                     initialMatches = matches,
-                    mode = mode,
-                    isCroppedQuery = !crop.isFullFrame()
+                    mode = mode
                 )
                 results = refined
                 searchMs = System.currentTimeMillis() - t0
@@ -328,13 +328,18 @@ private fun PhotoMatchScreen(
                     if (candidates.isEmpty()) {
                         Triple(extracted, emptyList<SearchMatch>(), "请先建立相册索引")
                     } else {
+                        val extraViews = listOfNotNull(
+                            extracted.autoSubjectSemantic,
+                            extracted.autoSubjectFlippedSemantic
+                        )
                         val ranked = EmbeddingMath.rankTopK(
                             query = extracted.semantic,
                             candidates = candidates,
-                            topK = 36,
+                            topK = 48,
                             minScore = minScoreThreshold,
                             queryColor = extracted.colorHist,
                             queryFlipped = extracted.flippedSemantic,
+                            extraQueryVectors = extraViews,
                             mode = searchMode,
                             excludeMediaId = excludeId
                         )
@@ -348,14 +353,13 @@ private fun PhotoMatchScreen(
             isSearching = false
             err?.let { showToast(it) }
 
-            // Stage-2: Local Patch Re-ranking automatically sharpens Top-20 rankings
+            // Stage-2: Cluttered-Scene Object Presence + 2D Geometric Coherence Re-ranking
             if (feats != null && feats.localPatches != null && matches.size > 1) {
                 isReranking = true
                 val refined = engine.rerankTopMatches(
                     queryFeatures = feats,
                     initialMatches = matches,
-                    mode = searchMode,
-                    isCroppedQuery = !crop.isFullFrame()
+                    mode = searchMode
                 )
                 results = refined
                 searchMs = System.currentTimeMillis() - t0
@@ -726,7 +730,7 @@ private fun PhotoMatchScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "DINOv2 视觉内核 · 局部细节二阶段精排",
+                            text = "外形优先 · 复杂实拍自动锁主体",
                             color = MinimalPalette.Muted,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -914,7 +918,11 @@ private fun PhotoMatchScreen(
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                val cropTag = if (queryCrop.isFullFrame()) "全图检索 · DINOv2" else "已框选主体 · DINOv2"
+                                val cropTag = when {
+                                    !queryCrop.isFullFrame() -> "已框选主体 · 外形检出"
+                                    queryFeatures?.autoDetectedBox != null -> "已自动锁主体 · 外形检出"
+                                    else -> "主产品外形 · DINOv2"
+                                }
                                 Text(
                                     text = cropTag,
                                     color = MinimalPalette.Ivory,
@@ -926,9 +934,9 @@ private fun PhotoMatchScreen(
                                 Spacer(Modifier.height(2.dp))
                                 val hasReranked = results.any { it.isReranked }
                                 val sub = when {
-                                    isSearching -> "DINOv2 提取特征中…"
-                                    isReranking -> "找到 ${results.size} 张 · 局部细节精排中…"
-                                    hasReranked -> "找到 ${results.size} 张 · 细节已精排"
+                                    isSearching -> "正在提取外形与主体特征…"
+                                    isReranking -> "找到 ${results.size} 张 · 检出同款外形中…"
+                                    hasReranked -> "找到 ${results.size} 张 · 已完成外形检出"
                                     else -> "找到 ${results.size} 张 · ${searchMs}ms"
                                 }
                                 Text(sub, color = MinimalPalette.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

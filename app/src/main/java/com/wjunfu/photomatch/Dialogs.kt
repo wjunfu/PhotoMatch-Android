@@ -570,6 +570,7 @@ fun MatchPreviewDialog(
     val semPct = (match.semanticScore * 100f).roundToInt().coerceIn(0, 100)
     val colPct = (match.colorScore * 100f).roundToInt().coerceIn(0, 100)
     val locPct = if (match.localScore >= 0f) (match.localScore * 100f).roundToInt().coerceIn(0, 100) else -1
+    val geoPct = if (match.geometryScore >= 0f) (match.geometryScore * 100f).roundToInt().coerceIn(0, 100) else -1
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -597,10 +598,10 @@ fun MatchPreviewDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.height(2.dp))
-                        val detailLine = if (locPct >= 0) {
-                            "全局 $semPct% · 细节 $locPct% · 色彩 $colPct%"
-                        } else {
-                            "款式 $semPct% · 色彩 $colPct%"
+                        val detailLine = when {
+                            locPct >= 0 && geoPct >= 0 -> "外形 $locPct% · 结构 $geoPct% · 色彩 $colPct%"
+                            locPct >= 0 -> "外形 $locPct% · 全局 $semPct% · 色彩 $colPct%"
+                            else -> "外形 $semPct% · 色彩 $colPct%"
                         }
                         Text(
                             text = detailLine,
