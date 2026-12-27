@@ -142,14 +142,19 @@ object EmbeddingMath {
                 val v = maxC
 
                 val weight = if (x in xMin..xMax && y in yMin..yMax) 2.5f else 1.0f
-                val hBin = ((hue / 360f) * 24f).toInt().coerceIn(0, 23)
+                // Circular linear interpolation across adjacent hue bins + strong hue weight for saturated pixels.
+                val huePos = (hue / 360f) * 24f
+                val h0 = huePos.toInt().coerceIn(0, 23)
+                val h1 = (h0 + 1) % 24
+                val frac = huePos - h0
+                val hueWeight = weight * (2.2f * sat)
+                hist[h0] += hueWeight * (1f - frac)
+                hist[h1] += hueWeight * frac
+
                 val sBin = (sat * 12f).toInt().coerceIn(0, 11)
                 val vBin = (v * 12f).toInt().coerceIn(0, 11)
-
-                // Weight hue by saturation so neutral gray/white pixels don't pollute red bin 0.
-                hist[hBin] += weight * (0.15f + 0.85f * sat)
-                hist[24 + sBin] += weight
-                hist[36 + vBin] += weight
+                hist[24 + sBin] += weight * 0.7f
+                hist[36 + vBin] += weight * 0.7f
 
                 x += step
             }
