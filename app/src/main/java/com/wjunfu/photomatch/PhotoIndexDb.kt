@@ -172,6 +172,34 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         return list
     }
 
+    fun loadRecent(limit: Int = 18): List<IndexedPhoto> {
+        val cached = memoryCache
+        if (cached != null) {
+            return cached.sortedByDescending { it.dateModified }.take(limit)
+        }
+        val list = ArrayList<IndexedPhoto>(limit)
+        readableDatabase.rawQuery(
+            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist FROM photos ORDER BY date_modified DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    IndexedPhoto(
+                        mediaId = c.getLong(0),
+                        uri = c.getString(1),
+                        displayName = c.getString(2),
+                        bucketName = c.getString(3),
+                        relativePath = c.getString(4),
+                        dateModified = c.getLong(5),
+                        embedding = EmbeddingMath.fromByteArray(c.getBlob(6)),
+                        colorHist = EmbeddingMath.fromByteArray(c.getBlob(7))
+                    )
+                )
+            }
+        }
+        return list
+    }
+
     fun count(): Int {
         memoryCache?.let { return it.size }
         readableDatabase.rawQuery("SELECT COUNT(*) FROM photos", null).use { c ->

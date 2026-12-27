@@ -2,9 +2,11 @@ package com.wjunfu.photomatch
 
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -22,22 +24,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Crop
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -56,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -64,6 +65,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
@@ -72,6 +74,20 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+object MinimalPalette {
+    val Bg = Color(0xFF09090B)
+    val Surface = Color(0xFF131316)
+    val SurfaceAlt = Color(0xFF1B1B20)
+    val Hairline = Color(0xFF27272E)
+    val Ivory = Color(0xFFF4F4F5)
+    val Ink = Color(0xFF09090B)
+    val Muted = Color(0xFF8E8E98)
+    val Subtle = Color(0xFF5A5A64)
+    val Platinum = Color(0xFFD4D4DC)
+    val ReadyDot = Color(0xFF34D399)
+    val UpdateDot = Color(0xFFF59E0B)
+}
 
 private enum class DragHandle { NONE, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, MOVE }
 
@@ -110,45 +126,39 @@ fun SubjectCropDialog(
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .clip(RoundedCornerShape(16.dp)),
-            color = MaterialTheme.colorScheme.surface
+                .fillMaxWidth(0.94f)
+                .clip(RoundedCornerShape(24.dp))
+                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(24.dp)),
+            color = MinimalPalette.Surface
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(modifier = Modifier.padding(18.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Crop, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "框选目标商品（排除背景干扰）",
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("框选目标主体", color = MinimalPalette.Ivory, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
+                        Text("拖动四角微调，排除杂乱背景", color = MinimalPalette.Muted, fontSize = 12.sp)
+                    }
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "关闭")
+                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
                     }
                 }
 
-                Text(
-                    text = "拖动四个蓝点调整选框，或按住框内拖动位置",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF94A3B8)
-                )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(14.dp))
 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 220.dp, max = 420.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black),
                     contentAlignment = Alignment.Center
                 ) {
                     val bmp = bitmap
                     if (bmp == null) {
-                        CircularProgressIndicator()
+                        CircularProgressIndicator(color = MinimalPalette.Ivory, strokeWidth = 2.dp)
                     } else {
                         val ratio = bmp.width.toFloat() / max(1, bmp.height).toFloat()
                         Box(
@@ -163,7 +173,7 @@ fun SubjectCropDialog(
                                             val h = max(1, canvasSize.height).toFloat()
                                             val nx = offset.x / w
                                             val ny = offset.y / h
-                                            val tol = 0.10f
+                                            val tol = 0.11f
                                             activeHandle = when {
                                                 abs(nx - left) < tol && abs(ny - top) < tol -> DragHandle.TOP_LEFT
                                                 abs(nx - right) < tol && abs(ny - top) < tol -> DragHandle.TOP_RIGHT
@@ -204,10 +214,7 @@ fun SubjectCropDialog(
                                                 val bh = bottom - top
                                                 val nl = (left + dx).coerceIn(0f, 1f - bw)
                                                 val nt = (top + dy).coerceIn(0f, 1f - bh)
-                                                left = nl
-                                                top = nt
-                                                right = nl + bw
-                                                bottom = nt + bh
+                                                left = nl; top = nt; right = nl + bw; bottom = nt + bh
                                             }
                                             DragHandle.NONE -> Unit
                                         }
@@ -225,62 +232,75 @@ fun SubjectCropDialog(
                                 val t = top * size.height
                                 val r = right * size.width
                                 val b = bottom * size.height
-                                val dim = Color(0x99000000)
+                                val dim = Color(0xAA000000)
 
-                                // Dimmed regions outside the crop box
                                 drawRect(dim, Offset(0f, 0f), Size(size.width, t))
                                 drawRect(dim, Offset(0f, b), Size(size.width, size.height - b))
                                 drawRect(dim, Offset(0f, t), Size(l, b - t))
                                 drawRect(dim, Offset(r, t), Size(size.width - r, b - t))
 
-                                // Bright border + 4 corner handles
-                                val accent = Color(0xFF38BDF8)
+                                // Ultra-clean white hairline box + Leica-style L corner brackets
                                 drawRect(
-                                    color = accent,
+                                    color = Color(0x88FFFFFF),
                                     topLeft = Offset(l, t),
                                     size = Size(r - l, b - t),
-                                    style = Stroke(width = 3.dp.toPx())
+                                    style = Stroke(width = 1.dp.toPx())
                                 )
-                                val radius = 9.dp.toPx()
-                                listOf(Offset(l, t), Offset(r, t), Offset(l, b), Offset(r, b)).forEach { pt ->
-                                    drawCircle(color = accent, radius = radius, center = pt)
-                                    drawCircle(color = Color.White, radius = radius * 0.45f, center = pt)
-                                }
+                                val cornerLen = 18.dp.toPx().coerceAtMost((r - l) * 0.35f).coerceAtMost((b - t) * 0.35f)
+                                val sw = 3.dp.toPx()
+                                val white = MinimalPalette.Ivory
+                                // Top-Left
+                                drawLine(white, Offset(l, t), Offset(l + cornerLen, t), sw, StrokeCap.Round)
+                                drawLine(white, Offset(l, t), Offset(l, t + cornerLen), sw, StrokeCap.Round)
+                                // Top-Right
+                                drawLine(white, Offset(r, t), Offset(r - cornerLen, t), sw, StrokeCap.Round)
+                                drawLine(white, Offset(r, t), Offset(r, t + cornerLen), sw, StrokeCap.Round)
+                                // Bottom-Left
+                                drawLine(white, Offset(l, b), Offset(l + cornerLen, b), sw, StrokeCap.Round)
+                                drawLine(white, Offset(l, b), Offset(l, b - cornerLen), sw, StrokeCap.Round)
+                                // Bottom-Right
+                                drawLine(white, Offset(r, b), Offset(r - cornerLen, b), sw, StrokeCap.Round)
+                                drawLine(white, Offset(r, b), Offset(r, b - cornerLen), sw, StrokeCap.Round)
                             }
                         }
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(14.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedButton(
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            left = 0f; top = 0f; right = 1f; bottom = 1f
-                        }
+                        modifier = Modifier.weight(1f).height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Platinum),
+                        onClick = { left = 0f; top = 0f; right = 1f; bottom = 1f }
                     ) {
-                        Text("全图")
+                        Text("全图", fontSize = 13.sp)
                     }
                     OutlinedButton(
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            left = 0.15f; top = 0.15f; right = 0.85f; bottom = 0.85f
-                        }
+                        modifier = Modifier.weight(1f).height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Platinum),
+                        onClick = { left = 0.15f; top = 0.15f; right = 0.85f; bottom = 0.85f }
                     ) {
-                        Text("居中 70%")
+                        Text("居中 70%", fontSize = 13.sp)
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Button(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MinimalPalette.Ivory,
+                        contentColor = MinimalPalette.Ink
+                    ),
                     onClick = { onConfirm(NormalizedCropRect(left, top, right, bottom).normalized()) }
                 ) {
-                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("确认框选并精准搜图")
+                    Text("确认框选并搜图", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -297,7 +317,6 @@ fun FolderSelectionDialog(
     var chosen by remember(currentSelection, deviceBuckets) {
         mutableStateOf(currentSelection)
     }
-
     val totalPhotos = deviceBuckets.sumOf { it.count }
     val selectedPhotos = if (chosen.isEmpty()) {
         totalPhotos
@@ -311,47 +330,50 @@ fun FolderSelectionDialog(
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.94f)
-                .clip(RoundedCornerShape(16.dp)),
-            color = MaterialTheme.colorScheme.surface
+                .fillMaxWidth(0.92f)
+                .clip(RoundedCornerShape(24.dp))
+                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(24.dp)),
+            color = MinimalPalette.Surface
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
+            Column(modifier = Modifier.padding(18.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text("选择要索引的相册文件夹", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("索引范围", color = MinimalPalette.Ivory, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
+                        Text("仅勾选常用产品目录，索引更快更精准", color = MinimalPalette.Muted, fontSize = 12.sp)
+                    }
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "关闭")
+                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
                     }
                 }
-                Text(
-                    text = "只勾选产品图/常用文件夹可提速 5 倍，避开几千张无关聊天截图。不勾选任何项 = 索引全部相册。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF94A3B8)
-                )
-                Spacer(Modifier.height(10.dp))
+
+                Spacer(Modifier.height(12.dp))
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { chosen = emptySet() }) {
-                        Text("全部相册 ($totalPhotos)")
-                    }
-                    TextButton(onClick = {
-                        // Quick preset: pick top 3 folders except Screenshots if present
-                        val smart = deviceBuckets
-                            .filterNot { it.name.contains("screenshot", ignoreCase = true) || it.name.contains("截屏") }
-                            .take(3)
-                            .map { it.name }
-                            .toSet()
-                        chosen = smart
-                    }) {
-                        Text("智能选常用目录")
-                    }
+                    MinimalChipPill(
+                        label = "全部相册 · $totalPhotos",
+                        selected = chosen.isEmpty(),
+                        onClick = { chosen = emptySet() }
+                    )
+                    MinimalChipPill(
+                        label = "排除截屏",
+                        selected = false,
+                        onClick = {
+                            chosen = deviceBuckets
+                                .filterNot { it.name.contains("screenshot", ignoreCase = true) || it.name.contains("截屏") }
+                                .map { it.name }
+                                .toSet()
+                        }
+                    )
                 }
+
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = MinimalPalette.Hairline, thickness = 0.6.dp)
 
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 320.dp)
+                        .heightIn(max = 310.dp)
                 ) {
                     items(deviceBuckets, key = { it.name }) { bucket ->
                         val checked = bucket.name in chosen
@@ -361,36 +383,86 @@ fun FolderSelectionDialog(
                                 .clickable {
                                     chosen = if (checked) chosen - bucket.name else chosen + bucket.name
                                 }
-                                .padding(vertical = 6.dp),
+                                .padding(vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = { isChecked ->
-                                    chosen = if (isChecked) chosen + bucket.name else chosen - bucket.name
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(if (checked) MinimalPalette.Ivory else Color.Transparent)
+                                    .border(
+                                        width = 1.2.dp,
+                                        color = if (checked) MinimalPalette.Ivory else MinimalPalette.Subtle,
+                                        shape = CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (checked) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = MinimalPalette.Ink,
+                                        modifier = Modifier.size(13.dp)
+                                    )
                                 }
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(bucket.name, modifier = Modifier.weight(1f))
+                            }
+                            Spacer(Modifier.width(12.dp))
                             Text(
-                                text = "${bucket.count} 张",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
+                                text = bucket.name,
+                                color = if (checked || chosen.isEmpty()) MinimalPalette.Ivory else MinimalPalette.Muted,
+                                fontSize = 14.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "${bucket.count}",
+                                color = MinimalPalette.Muted,
+                                fontSize = 13.sp
                             )
                         }
+                        HorizontalDivider(color = Color(0xFF1D1D22), thickness = 0.5.dp)
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(14.dp))
                 Button(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MinimalPalette.Ivory,
+                        contentColor = MinimalPalette.Ink
+                    ),
                     onClick = { onSaveAndSync(chosen) }
                 ) {
-                    val scopeText = if (chosen.isEmpty()) "全部 $totalPhotos 张" else "已选 ${chosen.size} 个目录 ($selectedPhotos 张)"
-                    Text("保存并开始索引 · $scopeText")
+                    val scopeText = if (chosen.isEmpty()) "全部 $totalPhotos 张" else "已选 ${chosen.size} 个目录 · $selectedPhotos 张"
+                    Text("确认并更新 · $scopeText", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
+    }
+}
+
+@Composable
+fun MinimalChipPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(100.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(100.dp),
+        color = if (selected) MinimalPalette.Ivory else MinimalPalette.SurfaceAlt,
+        border = if (selected) null else BorderStroke(0.8.dp, MinimalPalette.Hairline)
+    ) {
+        Text(
+            text = label,
+            color = if (selected) MinimalPalette.Ink else MinimalPalette.Platinum,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+        )
     }
 }
 
@@ -407,55 +479,69 @@ fun UpdateDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp)),
-            color = MaterialTheme.colorScheme.surface
+                .clip(RoundedCornerShape(24.dp))
+                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(24.dp)),
+            color = MinimalPalette.Surface
         ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text("发现新版本 ${update.versionTag}", fontWeight = FontWeight.Bold)
-                }
-                Spacer(Modifier.height(8.dp))
+            Column(modifier = Modifier.padding(20.dp)) {
+                Text("发现新版本 ${update.versionTag}", color = MinimalPalette.Ivory, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
                 val sizeMb = if (update.apkSizeBytes > 0) {
-                    String.format("%.1f MB", update.apkSizeBytes / (1024f * 1024f))
-                } else {
-                    ""
-                }
+                    String.format(" · %.1f MB", update.apkSizeBytes / (1024f * 1024f))
+                } else ""
                 Text(
-                    text = "当前版本 v${BuildConfig.VERSION_NAME} → 最新 ${update.versionTag} $sizeMb\n原地升级保留所有本地照片索引，无需手动去浏览器下载。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF94A3B8)
+                    text = "v${BuildConfig.VERSION_NAME} → ${update.versionTag}$sizeMb · 原地升级保留全部照片索引",
+                    color = MinimalPalette.Muted,
+                    fontSize = 12.sp
                 )
                 if (update.notes.isNotBlank()) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(12.dp))
                     Text(
-                        text = update.notes.take(400),
-                        style = MaterialTheme.typography.bodySmall
+                        text = update.notes.take(420),
+                        color = MinimalPalette.Platinum,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp
                     )
                 }
                 if (isDownloading) {
-                    Spacer(Modifier.height(12.dp))
-                    Text("正在后台下载更新：${(downloadProgress * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        text = "正在后台下载  ${(downloadProgress * 100).roundToInt()}%",
+                        color = MinimalPalette.Ivory,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
                     LinearProgressIndicator(
                         progress = { downloadProgress },
-                        modifier = Modifier.fillMaxWidth()
+                        color = MinimalPalette.Ivory,
+                        trackColor = MinimalPalette.SurfaceAlt,
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp))
                     )
                 }
                 errorText?.let {
-                    Spacer(Modifier.height(8.dp))
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(10.dp))
+                    Text(it, color = Color(0xFFFCA5A5), fontSize = 12.sp)
                 }
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(18.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
                     if (!isDownloading) {
-                        TextButton(onClick = onDismiss) { Text("稍后") }
+                        TextButton(onClick = onDismiss) {
+                            Text("稍后", color = MinimalPalette.Muted)
+                        }
                         Spacer(Modifier.width(8.dp))
-                        Button(onClick = onStartUpdate) { Text("一键下载安装") }
+                        Button(
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MinimalPalette.Ivory,
+                                contentColor = MinimalPalette.Ink
+                            ),
+                            onClick = onStartUpdate
+                        ) {
+                            Text("立即更新", fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -481,71 +567,81 @@ fun MatchPreviewDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.94f)
-                .clip(RoundedCornerShape(16.dp)),
-            color = MaterialTheme.colorScheme.surface
+                .clip(RoundedCornerShape(24.dp))
+                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(24.dp)),
+            color = MinimalPalette.Surface
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(modifier = Modifier.padding(16.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "综合 $pct% · ${match.photo.bucketName}",
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "匹配度 $pct%  ·  ${match.photo.bucketName}",
+                            color = MinimalPalette.Ivory,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "款式 $semPct%  ·  色彩 $colPct%",
+                            color = MinimalPalette.Muted,
+                            fontSize = 12.sp
+                        )
+                    }
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "关闭")
+                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
                     }
                 }
-                Text(
-                    text = "款式语义 $semPct%  ·  颜色接近度 $colPct%",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(Modifier.height(8.dp))
+
+                Spacer(Modifier.height(10.dp))
                 AsyncImage(
                     model = Uri.parse(match.photo.uri),
                     contentDescription = match.photo.displayName,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(350.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .height(360.dp)
+                        .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black)
                 )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "文件名：${match.photo.displayName}",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                if (match.photo.relativePath.isNotBlank()) {
-                    Text(
-                        text = "路径：${match.photo.relativePath}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF94A3B8)
-                    )
-                }
+
                 Spacer(Modifier.height(12.dp))
+                Text(match.photo.displayName, color = MinimalPalette.Platinum, fontSize = 13.sp, maxLines = 1)
+                if (match.photo.relativePath.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(match.photo.relativePath, color = MinimalPalette.Muted, fontSize = 11.sp, maxLines = 1)
+                }
+
+                Spacer(Modifier.height(16.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    FilledTonalButton(
+                    OutlinedButton(
                         onClick = onSearchWithThis,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory)
                     ) {
-                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("以这张继续搜")
+                        Text("以此再搜", fontSize = 14.sp)
                     }
                     Button(
                         onClick = onShare,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MinimalPalette.Ivory,
+                            contentColor = MinimalPalette.Ink
+                        )
                     ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("分享发回微信")
+                        Text("发送给微信", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

@@ -11,8 +11,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,8 +31,10 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -36,7 +45,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.FolderOpen
@@ -44,24 +53,18 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -75,19 +78,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.NumberFormat
+import java.util.Locale
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -108,13 +121,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val colors = darkColorScheme(
-                primary = Color(0xFF38BDF8),
-                secondary = Color(0xFFF59E0B),
-                background = Color(0xFF0B1120),
-                surface = Color(0xFF111827),
-                surfaceVariant = Color(0xFF1E293B),
-                onBackground = Color(0xFFF8FAFC),
-                onSurface = Color(0xFFF8FAFC)
+                primary = MinimalPalette.Ivory,
+                onPrimary = MinimalPalette.Ink,
+                secondary = MinimalPalette.Platinum,
+                background = MinimalPalette.Bg,
+                surface = MinimalPalette.Surface,
+                surfaceVariant = MinimalPalette.SurfaceAlt,
+                onBackground = MinimalPalette.Ivory,
+                onSurface = MinimalPalette.Ivory
             )
             MaterialTheme(colorScheme = colors) {
                 PhotoMatchScreen(
@@ -155,7 +169,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun PhotoMatchScreen(
     db: PhotoIndexDb,
@@ -181,6 +194,7 @@ private fun PhotoMatchScreen(
     }
     var indexedCount by remember { mutableStateOf(0) }
     var buckets by remember { mutableStateOf<List<BucketSummary>>(emptyList()) }
+    var recentPhotos by remember { mutableStateOf<List<IndexedPhoto>>(emptyList()) }
     var deviceBuckets by remember { mutableStateOf<List<BucketSummary>>(emptyList()) }
     var indexedBucketScope by remember { mutableStateOf(folderPrefs.getIndexedBuckets()) }
     var selectedFilterBuckets by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -200,7 +214,10 @@ private fun PhotoMatchScreen(
     var isSearching by remember { mutableStateOf(false) }
     var searchMs by remember { mutableLongStateOf(0L) }
     var results by remember { mutableStateOf<List<SearchMatch>>(emptyList()) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    // Auto-dismissing minimalist toast message
+    var toastMessage by remember { mutableStateOf<String?>(null) }
+    var toastSeq by remember { mutableLongStateOf(0L) }
 
     var previewMatch by remember { mutableStateOf<SearchMatch?>(null) }
     var multiSelectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -213,13 +230,26 @@ private fun PhotoMatchScreen(
     var updateProgress by remember { mutableFloatStateOf(0f) }
     var updateError by remember { mutableStateOf<String?>(null) }
 
+    fun showToast(msg: String) {
+        toastMessage = msg
+        toastSeq++
+    }
+
+    LaunchedEffect(toastSeq) {
+        if (toastMessage != null) {
+            delay(2600)
+            toastMessage = null
+        }
+    }
+
     fun refreshStats() {
         scope.launch {
-            val (cnt, bkts) = withContext(Dispatchers.IO) {
-                db.count() to db.listBuckets()
+            val (cnt, bkts, recent) = withContext(Dispatchers.IO) {
+                Triple(db.count(), db.listBuckets(), db.loadRecent(18))
             }
             indexedCount = cnt
             buckets = bkts
+            recentPhotos = recent
         }
     }
 
@@ -235,7 +265,7 @@ private fun PhotoMatchScreen(
             val (matches, err) = withContext(Dispatchers.IO) {
                 val candidates = db.loadAll(filterBuckets.ifEmpty { null })
                 if (candidates.isEmpty()) {
-                    emptyList<SearchMatch>() to "当前范围内还没有已索引的照片，请先点右上角文件夹或刷新建索引。"
+                    emptyList<SearchMatch>() to "当前范围尚无照片索引"
                 } else {
                     EmbeddingMath.rankTopK(
                         query = features.semantic,
@@ -251,7 +281,7 @@ private fun PhotoMatchScreen(
             searchMs = System.currentTimeMillis() - t0
             results = matches
             multiSelectedIds = emptySet()
-            statusMessage = err ?: if (matches.isEmpty()) "当前阈值下未找到匹配照片，可调低相似度滑块试试。" else null
+            err?.let { showToast(it) }
         }
     }
 
@@ -264,18 +294,17 @@ private fun PhotoMatchScreen(
         queryCrop = crop
         queryExcludeId = excludeId
         isSearching = true
-        statusMessage = null
         multiSelectedIds = emptySet()
         scope.launch {
             val t0 = System.currentTimeMillis()
             val (feats, matches, err) = withContext(Dispatchers.IO) {
                 val extracted = engine.extractFeaturesFromUri(uri, crop)
                 if (extracted == null) {
-                    Triple(null, emptyList<SearchMatch>(), "无法解析该图片，请换一张重试。")
+                    Triple(null, emptyList<SearchMatch>(), "无法解析该图片")
                 } else {
                     val candidates = db.loadAll(selectedFilterBuckets.ifEmpty { null })
                     if (candidates.isEmpty()) {
-                        Triple(extracted, emptyList<SearchMatch>(), "当前范围内还没有已索引的照片，请先点右上角选择文件夹并扫描。")
+                        Triple(extracted, emptyList<SearchMatch>(), "请先建立相册索引")
                     } else {
                         val ranked = EmbeddingMath.rankTopK(
                             query = extracted.semantic,
@@ -293,32 +322,33 @@ private fun PhotoMatchScreen(
             searchMs = System.currentTimeMillis() - t0
             queryFeatures = feats
             results = matches
-            statusMessage = err ?: if (matches.isEmpty()) "未找到相似度较高的本地照片，可尝试「框选主体」或调低阈值。" else null
             isSearching = false
+            err?.let { showToast(it) }
         }
     }
 
     fun startSync(scopeBuckets: Set<String> = indexedBucketScope) {
         if (!hasGalleryPerm || isIndexing) return
         isIndexing = true
-        statusMessage = null
         scope.launch {
             try {
                 val finalProg = indexer.syncGallery(allowedBuckets = scopeBuckets) { prog ->
                     indexProgress = prog
                     indexedCount = prog.totalIndexedInDb
                 }
-                buckets = withContext(Dispatchers.IO) { db.listBuckets() }
-                indexedCount = finalProg.totalIndexedInDb
-                val accel = if (engine.usingGpu) "GPU 加速" else "多核并行"
-                statusMessage = if (finalProg.newlyIndexed > 0) {
-                    "索引完成（$accel）：新增 ${finalProg.newlyIndexed} 张，共 ${finalProg.totalIndexedInDb} 张。"
-                } else {
-                    "相册已是最新（共 ${finalProg.totalIndexedInDb} 张已索引）。"
+                val (bkts, recent) = withContext(Dispatchers.IO) {
+                    db.listBuckets() to db.loadRecent(18)
                 }
+                buckets = bkts
+                recentPhotos = recent
+                indexedCount = finalProg.totalIndexedInDb
+                showToast(
+                    if (finalProg.newlyIndexed > 0) "已新增 ${finalProg.newlyIndexed} 张索引"
+                    else "相册索引已是最新"
+                )
                 queryFeatures?.let { rerankCachedFeatures(it) }
             } catch (e: Throwable) {
-                statusMessage = "扫描出错：${e.message ?: "未知错误"}"
+                showToast("扫描出错：${e.message ?: "请重试"}")
             } finally {
                 isIndexing = false
             }
@@ -334,17 +364,17 @@ private fun PhotoMatchScreen(
 
     fun checkUpdates(manual: Boolean) {
         scope.launch {
-            if (manual) statusMessage = "正在检查新版本…"
+            if (manual) showToast("正在检查更新…")
             val res = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
             res.onSuccess { upd ->
                 if (upd != null) {
                     availableUpdate = upd
                     if (manual) showUpdateDialog = true
                 } else if (manual) {
-                    statusMessage = "当前已是最新版本 (v${BuildConfig.VERSION_NAME})。"
+                    showToast("已是最新版本 · v${BuildConfig.VERSION_NAME}")
                 }
-            }.onFailure { err ->
-                if (manual) statusMessage = "检查更新失败：${err.message ?: "请检查网络"}"
+            }.onFailure {
+                if (manual) showToast("暂无法连接更新服务")
             }
         }
     }
@@ -354,29 +384,19 @@ private fun PhotoMatchScreen(
     ) { granted ->
         hasGalleryPerm = granted
         if (granted) {
-            if (!folderPrefs.hasConfiguredFolders()) {
-                openFolderPicker()
-            } else {
-                startSync()
-            }
+            if (!folderPrefs.hasConfiguredFolders()) openFolderPicker() else startSync()
         }
     }
 
     val pickPhotoLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            runSearch(uri)
-        }
-    }
+    ) { uri -> if (uri != null) runSearch(uri) }
 
     val takePictureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { ok ->
         val uri = pendingCameraUri
-        if (ok && uri != null) {
-            runSearch(uri)
-        }
+        if (ok && uri != null) runSearch(uri)
     }
 
     fun launchCamera() {
@@ -390,10 +410,9 @@ private fun PhotoMatchScreen(
     val cameraPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) launchCamera() else statusMessage = "需要相机权限才能拍照搜图。"
+        if (granted) launchCamera() else showToast("需要相机权限才能拍照")
     }
 
-    // Silent background update check once on startup
     LaunchedEffect(Unit) {
         checkUpdates(manual = false)
     }
@@ -403,13 +422,8 @@ private fun PhotoMatchScreen(
             refreshStats()
             val cnt = withContext(Dispatchers.IO) { db.count() }
             if (cnt == 0) {
-                if (!folderPrefs.hasConfiguredFolders()) {
-                    openFolderPicker()
-                } else {
-                    startSync()
-                }
+                if (!folderPrefs.hasConfiguredFolders()) openFolderPicker() else startSync()
             } else {
-                // Pre-warm RAM cache in background for instant search
                 withContext(Dispatchers.IO) { db.loadAll() }
             }
         }
@@ -426,287 +440,503 @@ private fun PhotoMatchScreen(
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text("以图找图 v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.Bold)
-                        val scopeHint = if (indexedBucketScope.isEmpty()) "全相册" else "${indexedBucketScope.size}个指定目录"
-                        Text(
-                            text = "已索引 $indexedCount 张 ($scopeHint) · 照片零上传",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = {
-                            if (hasGalleryPerm) openFolderPicker() else galleryPermLauncher.launch(galleryPermission)
-                        },
-                        enabled = !isIndexing
-                    ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = "选择索引文件夹")
-                    }
-                    IconButton(
-                        onClick = {
-                            if (availableUpdate != null) showUpdateDialog = true else checkUpdates(manual = true)
-                        }
-                    ) {
-                        BadgedBox(
-                            badge = {
-                                if (availableUpdate != null) {
-                                    Badge(containerColor = MaterialTheme.colorScheme.secondary)
-                                }
-                            }
-                        ) {
-                            Icon(Icons.Default.SystemUpdate, contentDescription = "检查更新")
-                        }
-                    }
-                    IconButton(
-                        onClick = {
-                            if (hasGalleryPerm) startSync() else galleryPermLauncher.launch(galleryPermission)
-                        },
-                        enabled = !isIndexing
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "更新索引")
-                    }
-                }
-            )
-        }
-    ) { innerPadding ->
+    val formattedCount = remember(indexedCount) {
+        NumberFormat.getNumberInstance(Locale.US).format(indexedCount)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MinimalPalette.Bg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 14.dp)
+                .padding(horizontal = 18.dp)
         ) {
-            // Non-intrusive OTA update banner when a newer release is available
+            // Minimalist Editorial Header — single line, zero wrap
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 14.dp, bottom = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "以图找图",
+                        color = MinimalPalette.Ivory,
+                        fontSize = 23.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.4).sp,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (isIndexing) MinimalPalette.UpdateDot else MinimalPalette.ReadyDot)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        val scopeText = if (indexedBucketScope.isEmpty()) "全相册" else "${indexedBucketScope.size} 个目录"
+                        Text(
+                            text = "$formattedCount 张 · $scopeText · 本地离线",
+                            color = MinimalPalette.Muted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MinimalIconButton(
+                        icon = Icons.Default.FolderOpen,
+                        contentDescription = "索引目录",
+                        enabled = !isIndexing,
+                        onClick = { if (hasGalleryPerm) openFolderPicker() else galleryPermLauncher.launch(galleryPermission) }
+                    )
+                    MinimalIconButton(
+                        icon = Icons.Default.SystemUpdate,
+                        contentDescription = "检查更新",
+                        showDot = availableUpdate != null,
+                        onClick = { if (availableUpdate != null) showUpdateDialog = true else checkUpdates(manual = true) }
+                    )
+                    MinimalIconButton(
+                        icon = Icons.Default.Refresh,
+                        contentDescription = "同步索引",
+                        enabled = !isIndexing,
+                        onClick = { if (hasGalleryPerm) startSync() else galleryPermLauncher.launch(galleryPermission) }
+                    )
+                }
+            }
+
+            // Subtle OTA update pill (only when a newer release exists)
             availableUpdate?.let { upd ->
-                Card(
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp)
-                        .combinedClickable(onClick = { showUpdateDialog = true }),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F))
+                        .padding(bottom = 12.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { showUpdateDialog = true },
+                    shape = RoundedCornerShape(14.dp),
+                    color = MinimalPalette.SurfaceAlt,
+                    border = BorderStroke(0.8.dp, Color(0x55F59E0B))
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(MinimalPalette.UpdateDot)
+                        )
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            text = "发现新版本 ${upd.versionTag}，点击直接应用内一键升级",
-                            style = MaterialTheme.typography.bodySmall,
+                            text = "新版本 ${upd.versionTag} 已就绪，点击应用内直接升级",
+                            color = MinimalPalette.Ivory,
+                            fontSize = 12.sp,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
             }
 
-            if (!hasGalleryPerm) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text("请授予相册读取权限", fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "所有照片特征计算与搜索 100% 在手机本地完成，绝不上传任何照片；联网权限仅用于应用内一键检查新版本。",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Button(onClick = { galleryPermLauncher.launch(galleryPermission) }) {
-                            Text("授权并选择要索引的文件夹")
-                        }
-                    }
-                }
-            }
-
+            // Indexing progress strip
             if (isIndexing) {
                 val prog = indexProgress
-                Card(
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 6.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                        .padding(bottom = 12.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MinimalPalette.Surface,
+                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        val label = if (prog != null && prog.total > 0) {
-                            "高速多线程离线提取特征：${prog.processed} / ${prog.total} 张"
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        val txt = if (prog != null && prog.total > 0) {
+                            "正在本地提取特征  ${prog.processed} / ${prog.total}"
                         } else {
-                            "正在扫描相册变化…"
+                            "正在扫描新增照片…"
                         }
-                        Text(label, style = MaterialTheme.typography.bodySmall)
+                        Text(txt, color = MinimalPalette.Platinum, fontSize = 12.sp)
                         Spacer(Modifier.height(8.dp))
                         if (prog != null && prog.total > 0) {
                             LinearProgressIndicator(
                                 progress = { prog.processed.toFloat() / prog.total.toFloat() },
-                                modifier = Modifier.fillMaxWidth()
+                                color = MinimalPalette.Ivory,
+                                trackColor = MinimalPalette.SurfaceAlt,
+                                modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(4.dp))
                             )
                         } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            LinearProgressIndicator(
+                                color = MinimalPalette.Ivory,
+                                trackColor = MinimalPalette.SurfaceAlt,
+                                modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(4.dp))
+                            )
                         }
                     }
                 }
             }
 
-            // Primary action bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        pickPhotoLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    }
-                ) {
-                    Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("相册选图搜")
-                }
-                FilledTonalButton(
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                            launchCamera()
-                        } else {
-                            cameraPermLauncher.launch(Manifest.permission.CAMERA)
-                        }
-                    }
-                ) {
-                    Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("拍照搜同款")
-                }
-            }
-
-            // Folder filter chips
-            if (buckets.isNotEmpty()) {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(bottom = 6.dp)
-                ) {
-                    item {
-                        FilterChip(
-                            selected = selectedFilterBuckets.isEmpty(),
-                            onClick = {
-                                selectedFilterBuckets = emptySet()
-                                queryFeatures?.let { rerankCachedFeatures(it, filterBuckets = emptySet()) }
-                            },
-                            label = { Text("全部已索引 ($indexedCount)") }
-                        )
-                    }
-                    items(buckets, key = { it.name }) { bucket ->
-                        val isSel = bucket.name in selectedFilterBuckets
-                        FilterChip(
-                            selected = isSel,
-                            onClick = {
-                                val next = if (isSel) selectedFilterBuckets - bucket.name else selectedFilterBuckets + bucket.name
-                                selectedFilterBuckets = next
-                                queryFeatures?.let { rerankCachedFeatures(it, filterBuckets = next) }
-                            },
-                            label = { Text("${bucket.name} (${bucket.count})") }
-                        )
-                    }
-                }
-            }
-
-            // Query preview card + Subject Crop + Mode/Threshold controls
-            if (queryUri != null) {
-                Card(
+            if (!hasGalleryPerm) {
+                // Minimalist permission onboarding card
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                        .padding(top = 18.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    color = MinimalPalette.Surface,
+                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
                 ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        ViewfinderMark(modifier = Modifier.size(54.dp))
+                        Spacer(Modifier.height(16.dp))
+                        Text("授权本地相册", color = MinimalPalette.Ivory, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "特征提取与检索全程在手机离线完成，绝不上传任何照片",
+                            color = MinimalPalette.Muted,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(20.dp))
+                        Button(
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MinimalPalette.Ivory,
+                                contentColor = MinimalPalette.Ink
+                            ),
+                            onClick = { galleryPermLauncher.launch(galleryPermission) }
+                        ) {
+                            Text("允许访问并选择目录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            } else if (queryUri == null) {
+                // === HOME VIEW: Editorial Hero Search Card + Quick Recent Filmstrip ===
+                if (buckets.isNotEmpty()) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 16.dp)
+                    ) {
+                        item {
+                            MinimalChipPill(
+                                label = "全部 $formattedCount",
+                                selected = selectedFilterBuckets.isEmpty(),
+                                onClick = { selectedFilterBuckets = emptySet() }
+                            )
+                        }
+                        items(buckets, key = { it.name }) { bucket ->
+                            val isSel = bucket.name in selectedFilterBuckets
+                            MinimalChipPill(
+                                label = "${bucket.name} · ${bucket.count}",
+                                selected = isSel,
+                                onClick = {
+                                    selectedFilterBuckets = if (isSel) selectedFilterBuckets - bucket.name else selectedFilterBuckets + bucket.name
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Hero Search Focus Card
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0xFF17171C), Color(0xFF101013))
+                            )
+                        )
+                        .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(26.dp))
+                        .padding(horizontal = 22.dp, vertical = 28.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        ViewfinderMark(modifier = Modifier.size(62.dp))
+                        Spacer(Modifier.height(18.dp))
+                        Text(
+                            text = "以图搜图 · 毫秒锁定",
+                            color = MinimalPalette.Ivory,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.2).sp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "支持框选主体、款式与色彩融合匹配",
+                            color = MinimalPalette.Muted,
+                            fontSize = 13.sp
+                        )
+                        Spacer(Modifier.height(24.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                modifier = Modifier.weight(1f).height(48.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MinimalPalette.Ivory,
+                                    contentColor = MinimalPalette.Ink
+                                ),
+                                onClick = {
+                                    pickPhotoLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                            ) {
+                                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("从相册选图", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f).height(48.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = MinimalPalette.SurfaceAlt,
+                                    contentColor = MinimalPalette.Ivory
+                                ),
+                                onClick = {
+                                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                        launchCamera()
+                                    } else {
+                                        cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("拍照搜图", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // Subtle single-line WeChat share pill
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(100.dp),
+                    color = MinimalPalette.Surface,
+                    border = BorderStroke(0.6.dp, Color(0xFF1F1F25))
+                ) {
+                    Text(
+                        text = "微信长按图片 → 分享到「以图找图」即可直达搜同款",
+                        color = MinimalPalette.Muted,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                    )
+                }
+
+                // Editorial recent gallery strip (tap any photo to find similar)
+                if (recentPhotos.isNotEmpty()) {
+                    Spacer(Modifier.height(22.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "最近照片",
+                            color = MinimalPalette.Platinum,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "轻点直接找相似",
+                            color = MinimalPalette.Subtle,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        items(recentPhotos, key = { it.mediaId }) { photo ->
+                            AsyncImage(
+                                model = Uri.parse(photo.uri),
+                                contentDescription = photo.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .width(96.dp)
+                                    .height(122.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .border(0.6.dp, MinimalPalette.Hairline, RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        runSearch(Uri.parse(photo.uri), excludeId = photo.mediaId)
+                                    }
+                            )
+                        }
+                    }
+                }
+            } else {
+                // === ACTIVE SEARCH RESULTS VIEW ===
+                if (buckets.isNotEmpty()) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    ) {
+                        item {
+                            MinimalChipPill(
+                                label = "全部",
+                                selected = selectedFilterBuckets.isEmpty(),
+                                onClick = {
+                                    selectedFilterBuckets = emptySet()
+                                    queryFeatures?.let { rerankCachedFeatures(it, filterBuckets = emptySet()) }
+                                }
+                            )
+                        }
+                        items(buckets, key = { it.name }) { bucket ->
+                            val isSel = bucket.name in selectedFilterBuckets
+                            MinimalChipPill(
+                                label = "${bucket.name} · ${bucket.count}",
+                                selected = isSel,
+                                onClick = {
+                                    val next = if (isSel) selectedFilterBuckets - bucket.name else selectedFilterBuckets + bucket.name
+                                    selectedFilterBuckets = next
+                                    queryFeatures?.let { rerankCachedFeatures(it, filterBuckets = next) }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Compact Glass Query Control Card
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    color = MinimalPalette.Surface,
+                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             AsyncImage(
                                 model = queryUri,
-                                contentDescription = "待搜图片",
+                                contentDescription = "目标图",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
-                                    .size(58.dp)
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .size(54.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(0.6.dp, MinimalPalette.Hairline, RoundedCornerShape(12.dp))
                             )
-                            Spacer(Modifier.width(10.dp))
+                            Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                val cropLabel = if (queryCrop.isFullFrame()) "全图匹配" else "已框选主体"
-                                Text("目标图 · $cropLabel", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                                if (isSearching) {
-                                    Text("正在提取特征并匹配…", style = MaterialTheme.typography.bodySmall)
-                                } else {
-                                    Text(
-                                        "命中 ${results.size} 张 · 内存瞬搜 ${searchMs}ms",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
+                                val cropTag = if (queryCrop.isFullFrame()) "全图检索" else "已框选主体"
+                                Text(cropTag, color = MinimalPalette.Ivory, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(2.dp))
+                                val sub = if (isSearching) "匹配中…" else "找到 ${results.size} 张 · ${searchMs}ms"
+                                Text(sub, color = MinimalPalette.Muted, fontSize = 12.sp)
                             }
                             if (isSearching) {
-                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MinimalPalette.Ivory
+                                )
                             } else {
-                                FilledTonalButton(
-                                    onClick = { showCropDialog = true },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { showCropDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MinimalPalette.SurfaceAlt,
+                                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
                                 ) {
-                                    Icon(Icons.Default.Crop, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("框选主体", style = MaterialTheme.typography.labelMedium)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Default.Crop, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("框选", color = MinimalPalette.Ivory, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    }
                                 }
-                                IconButton(onClick = {
-                                    queryUri = null
-                                    queryFeatures = null
-                                    queryCrop = NormalizedCropRect()
-                                    results = emptyList()
-                                    multiSelectedIds = emptySet()
-                                    statusMessage = null
-                                }) {
-                                    Icon(Icons.Default.Close, contentDescription = "清除")
+                                Spacer(Modifier.width(4.dp))
+                                IconButton(
+                                    modifier = Modifier.size(34.dp),
+                                    onClick = {
+                                        queryUri = null
+                                        queryFeatures = null
+                                        queryCrop = NormalizedCropRect()
+                                        results = emptyList()
+                                        multiSelectedIds = emptySet()
+                                    }
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "返回", tint = MinimalPalette.Muted, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
 
-                        // Mode chips + threshold slider
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(10.dp))
+
+                        // Segmented Control for SearchMode
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(MinimalPalette.Bg)
+                                .border(0.6.dp, MinimalPalette.Hairline, RoundedCornerShape(11.dp))
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             SearchMode.entries.forEach { mode ->
-                                FilterChip(
-                                    selected = searchMode == mode,
-                                    onClick = {
-                                        searchMode = mode
-                                        queryFeatures?.let { rerankCachedFeatures(it, mode = mode) }
-                                    },
-                                    label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) }
-                                )
+                                val active = searchMode == mode
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (active) MinimalPalette.Ivory else Color.Transparent)
+                                        .clickable {
+                                            searchMode = mode
+                                            queryFeatures?.let { rerankCachedFeatures(it, mode = mode) }
+                                        }
+                                        .padding(vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        color = if (active) MinimalPalette.Ink else MinimalPalette.Muted,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
                             }
                         }
+
+                        // Compact threshold slider
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "最低相似度 ${(minScoreThreshold * 100).roundToInt()}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF94A3B8)
+                                text = "阈值 ${(minScoreThreshold * 100).roundToInt()}%",
+                                color = MinimalPalette.Muted,
+                                fontSize = 11.sp
                             )
                             Spacer(Modifier.width(8.dp))
                             Slider(
@@ -716,113 +946,144 @@ private fun PhotoMatchScreen(
                                     queryFeatures?.let { rerankCachedFeatures(it, minScore = minScoreThreshold) }
                                 },
                                 valueRange = 0.20f..0.85f,
-                                modifier = Modifier.weight(1f)
+                                colors = SliderDefaults.colors(
+                                    thumbColor = MinimalPalette.Ivory,
+                                    activeTrackColor = MinimalPalette.Ivory,
+                                    inactiveTrackColor = MinimalPalette.SurfaceAlt
+                                ),
+                                modifier = Modifier.weight(1f).height(28.dp)
                             )
                         }
                     }
                 }
-            }
 
-            // Multi-select batch share bar
-            if (multiSelectedIds.isNotEmpty()) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 8.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0F3D5E))
-                ) {
-                    Row(
+                // Multi-select batch share bar
+                if (multiSelectedIds.isNotEmpty()) {
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(bottom = 10.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MinimalPalette.Ivory
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "已选 ${multiSelectedIds.size} 张",
+                                color = MinimalPalette.Ink,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "取消",
+                                color = MinimalPalette.Subtle,
+                                fontSize = 13.sp,
+                                modifier = Modifier
+                                    .clickable { multiSelectedIds = emptySet() }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        val uris = ArrayList(
+                                            results.filter { it.photo.mediaId in multiSelectedIds }
+                                                .map { Uri.parse(it.photo.uri) }
+                                        )
+                                        if (uris.isNotEmpty()) {
+                                            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                                type = "image/*"
+                                                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "打包发给微信"))
+                                        }
+                                    },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MinimalPalette.Ink
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("发微信", color = MinimalPalette.Ivory, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (results.isEmpty() && !isSearching) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "已多选 ${multiSelectedIds.size} 张同款",
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f)
+                            text = "当前条件下未命中相似图片\n可尝试点「框选」或调低阈值",
+                            color = MinimalPalette.Muted,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
                         )
-                        FilledTonalButton(onClick = { multiSelectedIds = emptySet() }) {
-                            Text("取消")
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Button(onClick = {
-                            val uris = ArrayList(
-                                results.filter { it.photo.mediaId in multiSelectedIds }
-                                    .map { Uri.parse(it.photo.uri) }
-                            )
-                            if (uris.isNotEmpty()) {
-                                val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                                    type = "image/*"
-                                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(results, key = { it.photo.mediaId }) { match ->
+                            val isSel = match.photo.mediaId in multiSelectedIds
+                            MinimalMatchCard(
+                                match = match,
+                                selected = isSel,
+                                onClick = {
+                                    if (multiSelectedIds.isNotEmpty()) {
+                                        multiSelectedIds = if (isSel) multiSelectedIds - match.photo.mediaId else multiSelectedIds + match.photo.mediaId
+                                    } else {
+                                        previewMatch = match
+                                    }
+                                },
+                                onLongClick = {
+                                    multiSelectedIds = if (isSel) multiSelectedIds - match.photo.mediaId else multiSelectedIds + match.photo.mediaId
                                 }
-                                context.startActivity(Intent.createChooser(intent, "打包发给微信"))
-                            }
-                        }) {
-                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("打包发微信")
+                            )
                         }
                     }
                 }
             }
+        }
 
-            statusMessage?.let { msg ->
-                Text(
-                    text = msg,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.padding(bottom = 6.dp)
-                )
-            }
-
-            if (results.isEmpty() && queryUri == null && hasGalleryPerm) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
+        // Transient bottom floating toast capsule (never pollutes layout)
+        AnimatedVisibility(
+            visible = toastMessage != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 24.dp, start = 24.dp, end = 24.dp)
+        ) {
+            toastMessage?.let { msg ->
+                Surface(
+                    shape = RoundedCornerShape(100.dp),
+                    color = Color(0xEE1C1C21),
+                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
                 ) {
                     Text(
-                        text = "提示：\n1. 点右上角「文件夹图标」可只索引产品图目录，速度更快\n2. 选图后可点「框选主体」排除背景干扰\n3. 微信长按图片 → 分享到「以图找图」直接搜\n4. 长按搜索结果可多选打包发回微信",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color(0xFF94A3B8)
+                        text = msg,
+                        color = MinimalPalette.Ivory,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
                     )
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    contentPadding = PaddingValues(bottom = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(results, key = { it.photo.mediaId }) { match ->
-                        val isMultiSelected = match.photo.mediaId in multiSelectedIds
-                        MatchCard(
-                            match = match,
-                            selected = isMultiSelected,
-                            onClick = {
-                                if (multiSelectedIds.isNotEmpty()) {
-                                    multiSelectedIds = if (isMultiSelected) {
-                                        multiSelectedIds - match.photo.mediaId
-                                    } else {
-                                        multiSelectedIds + match.photo.mediaId
-                                    }
-                                } else {
-                                    previewMatch = match
-                                }
-                            },
-                            onLongClick = {
-                                multiSelectedIds = if (isMultiSelected) {
-                                    multiSelectedIds - match.photo.mediaId
-                                } else {
-                                    multiSelectedIds + match.photo.mediaId
-                                }
-                            }
-                        )
-                    }
                 }
             }
         }
@@ -870,14 +1131,12 @@ private fun PhotoMatchScreen(
                 updateError = null
                 updateProgress = 0f
                 scope.launch {
-                    val res = AppUpdater.downloadApk(context, upd) { p ->
-                        updateProgress = p
-                    }
+                    val res = AppUpdater.downloadApk(context, upd) { p -> updateProgress = p }
                     isDownloadingUpdate = false
                     res.onSuccess { apkFile ->
                         val launched = AppUpdater.installApk(context, apkFile)
                         if (!launched) {
-                            updateError = "请先在刚才打开的系统设置中允许「安装未知应用」，然后返回再点一次一键安装。"
+                            updateError = "请先在系统设置中允许「安装未知应用」，返回后再点立即更新。"
                         } else {
                             showUpdateDialog = false
                         }
@@ -895,11 +1154,7 @@ private fun PhotoMatchScreen(
             onDismiss = { previewMatch = null },
             onSearchWithThis = {
                 previewMatch = null
-                runSearch(
-                    uri = Uri.parse(match.photo.uri),
-                    crop = NormalizedCropRect(),
-                    excludeId = match.photo.mediaId
-                )
+                runSearch(Uri.parse(match.photo.uri), crop = NormalizedCropRect(), excludeId = match.photo.mediaId)
             },
             onShare = {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -907,86 +1162,169 @@ private fun PhotoMatchScreen(
                     putExtra(Intent.EXTRA_STREAM, Uri.parse(match.photo.uri))
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(shareIntent, "分享相似图片"))
+                context.startActivity(Intent.createChooser(shareIntent, "发送给微信"))
             }
+        )
+    }
+}
+
+@Composable
+private fun MinimalIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    enabled: Boolean = true,
+    showDot: Boolean = false,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(MinimalPalette.Surface)
+            .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(11.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) MinimalPalette.Platinum else MinimalPalette.Subtle,
+            modifier = Modifier.size(18.dp)
+        )
+        if (showDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(MinimalPalette.UpdateDot)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ViewfinderMark(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val pad = w * 0.12f
+        val len = w * 0.22f
+        val stroke = w * 0.042f
+        val silver = Color(0xFFE4E4E7)
+
+        // Four refined rounded corner brackets
+        drawLine(silver, Offset(pad, pad), Offset(pad + len, pad), stroke, StrokeCap.Round)
+        drawLine(silver, Offset(pad, pad), Offset(pad, pad + len), stroke, StrokeCap.Round)
+
+        drawLine(silver, Offset(w - pad, pad), Offset(w - pad - len, pad), stroke, StrokeCap.Round)
+        drawLine(silver, Offset(w - pad, pad), Offset(w - pad, pad + len), stroke, StrokeCap.Round)
+
+        drawLine(silver, Offset(pad, h - pad), Offset(pad + len, h - pad), stroke, StrokeCap.Round)
+        drawLine(silver, Offset(pad, h - pad), Offset(pad, h - pad - len), stroke, StrokeCap.Round)
+
+        drawLine(silver, Offset(w - pad, h - pad), Offset(w - pad - len, h - pad), stroke, StrokeCap.Round)
+        drawLine(silver, Offset(w - pad, h - pad), Offset(w - pad, h - pad - len), stroke, StrokeCap.Round)
+
+        // Frosted inner lens ring + focus dot
+        drawCircle(
+            color = Color(0x66FFFFFF),
+            radius = w * 0.22f,
+            center = center,
+            style = Stroke(width = w * 0.045f)
+        )
+        drawCircle(
+            color = MinimalPalette.Ivory,
+            radius = w * 0.045f,
+            center = center
         )
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MatchCard(
+private fun MinimalMatchCard(
     match: SearchMatch,
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val pct = (match.score * 100f).roundToInt().coerceIn(0, 100)
-    Card(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .then(
-                if (selected) Modifier.border(2.dp, Color(0xFF38BDF8), RoundedCornerShape(12.dp))
-                else Modifier
-            )
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
-        Column {
-            Box {
-                AsyncImage(
-                    model = Uri.parse(match.photo.uri),
-                    contentDescription = match.photo.displayName,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(0.95f)
+                .clip(RoundedCornerShape(16.dp))
+                .border(
+                    width = if (selected) 2.dp else 0.6.dp,
+                    color = if (selected) MinimalPalette.Ivory else MinimalPalette.Hairline,
+                    shape = RoundedCornerShape(16.dp)
                 )
-                Surface(
-                    color = Color(0xCC0F172A),
-                    shape = RoundedCornerShape(bottomEnd = 10.dp),
-                    modifier = Modifier.align(Alignment.TopStart)
+        ) {
+            AsyncImage(
+                model = Uri.parse(match.photo.uri),
+                contentDescription = match.photo.displayName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            // Subtle frosted similarity pill at bottom-left
+            Surface(
+                color = Color(0xBB09090B),
+                shape = RoundedCornerShape(100.dp),
+                border = BorderStroke(0.5.dp, Color(0x33FFFFFF)),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp)
+            ) {
+                Text(
+                    text = "$pct%",
+                    color = MinimalPalette.Ivory,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(MinimalPalette.Ivory),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "匹配 $pct%",
-                        color = if (pct >= 80) Color(0xFF38BDF8) else Color(0xFFF59E0B),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    Icon(
+                        Icons.Default.Check,
+                        contentDescription = "已选",
+                        tint = MinimalPalette.Ink,
+                        modifier = Modifier.size(14.dp)
                     )
                 }
-                if (selected) {
-                    Surface(
-                        color = Color(0xCC0F172A),
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.CheckCircle,
-                            contentDescription = "已选",
-                            tint = Color(0xFF38BDF8),
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-            Column(modifier = Modifier.padding(8.dp)) {
-                Text(
-                    text = match.photo.displayName,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = match.photo.bucketName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFF94A3B8),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = match.photo.displayName,
+            color = MinimalPalette.Platinum,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 2.dp)
+        )
+        Text(
+            text = match.photo.bucketName,
+            color = MinimalPalette.Subtle,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 2.dp)
+        )
     }
 }
