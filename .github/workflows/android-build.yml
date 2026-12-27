@@ -1,0 +1,53 @@
+name: Android APK Build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Download MobileNetV3-Large TFLite model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fL "https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_large/float32/latest/mobilenet_v3_large.tflite" \
+            -o app/src/main/assets/mobilenet_v3_large.tflite
+          ls -lh app/src/main/assets/mobilenet_v3_large.tflite
+          test $(stat -c%s app/src/main/assets/mobilenet_v3_large.tflite) -gt 1000000
+
+      - name: Run unit tests and assemble APK
+        run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare APK artifact
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk PhotoMatch-v1.0.0.apk
+          sha256sum PhotoMatch-v1.0.0.apk > SHA256.txt
+          ls -lh PhotoMatch-v1.0.0.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhotoMatch-Android-APK
+          path: |
+            PhotoMatch-v1.0.0.apk
+            SHA256.txt
