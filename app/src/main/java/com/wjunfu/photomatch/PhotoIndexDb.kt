@@ -148,11 +148,11 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
      */
     fun getGalleryMean(): FloatArray? {
         val existing = cachedGalleryMean
-        if (existing != null) return existing.ifEmpty { null }
+        if (existing != null) return if (existing.isEmpty()) null else existing
         val all = loadAll()
         val mean = EmbeddingMath.computeGalleryMean(all)
         cachedGalleryMean = mean
-        return mean.ifEmpty { null }
+        return if (mean.isEmpty()) null else mean
     }
 
     private fun loadAllFromDisk(): List<IndexedPhoto> {
