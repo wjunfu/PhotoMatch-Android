@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -63,6 +64,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -272,35 +274,38 @@ fun SubjectCropDialog(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedButton(
-                        modifier = Modifier.weight(1f).height(42.dp),
+                        modifier = Modifier.weight(1f).height(44.dp),
                         shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Platinum),
                         onClick = { left = 0f; top = 0f; right = 1f; bottom = 1f }
                     ) {
-                        Text("全图", fontSize = 13.sp)
+                        Text("全图", fontSize = 13.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
-                        modifier = Modifier.weight(1f).height(42.dp),
+                        modifier = Modifier.weight(1f).height(44.dp),
                         shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Platinum),
                         onClick = { left = 0.15f; top = 0.15f; right = 0.85f; bottom = 0.85f }
                     ) {
-                        Text("居中 70%", fontSize = 13.sp)
+                        Text("居中 70%", fontSize = 13.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 Spacer(Modifier.height(10.dp))
                 Button(
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MinimalPalette.Ivory,
                         contentColor = MinimalPalette.Ink
                     ),
                     onClick = { onConfirm(NormalizedCropRect(left, top, right, bottom).normalized()) }
                 ) {
-                    Text("确认框选并搜图", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text("确认框选并搜图", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -412,6 +417,8 @@ fun FolderSelectionDialog(
                                 text = bucket.name,
                                 color = if (checked || chosen.isEmpty()) MinimalPalette.Ivory else MinimalPalette.Muted,
                                 fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
                             Text(
@@ -426,16 +433,17 @@ fun FolderSelectionDialog(
 
                 Spacer(Modifier.height(14.dp))
                 Button(
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MinimalPalette.Ivory,
                         contentColor = MinimalPalette.Ink
                     ),
                     onClick = { onSaveAndSync(chosen) }
                 ) {
-                    val scopeText = if (chosen.isEmpty()) "全部 $totalPhotos 张" else "已选 ${chosen.size} 个目录 · $selectedPhotos 张"
-                    Text("确认并更新 · $scopeText", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    val scopeText = if (chosen.isEmpty()) "全部 $totalPhotos 张" else "${chosen.size} 个目录 · $selectedPhotos 张"
+                    Text("确认并更新 · $scopeText", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -461,6 +469,8 @@ fun MinimalChipPill(
             color = if (selected) MinimalPalette.Ink else MinimalPalette.Platinum,
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
         )
     }
@@ -490,7 +500,7 @@ fun UpdateDialog(
                     String.format(" · %.1f MB", update.apkSizeBytes / (1024f * 1024f))
                 } else ""
                 Text(
-                    text = "v${BuildConfig.VERSION_NAME} → ${update.versionTag}$sizeMb · 原地升级保留全部照片索引",
+                    text = "v${BuildConfig.VERSION_NAME} → ${update.versionTag}$sizeMb · 应用内直接下载安装",
                     color = MinimalPalette.Muted,
                     fontSize = 12.sp
                 )
@@ -559,6 +569,7 @@ fun MatchPreviewDialog(
     val pct = (match.score * 100f).roundToInt().coerceIn(0, 100)
     val semPct = (match.semanticScore * 100f).roundToInt().coerceIn(0, 100)
     val colPct = (match.colorScore * 100f).roundToInt().coerceIn(0, 100)
+    val locPct = if (match.localScore >= 0f) (match.localScore * 100f).roundToInt().coerceIn(0, 100) else -1
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -581,13 +592,22 @@ fun MatchPreviewDialog(
                             text = "匹配度 $pct%  ·  ${match.photo.bucketName}",
                             color = MinimalPalette.Ivory,
                             fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.height(2.dp))
+                        val detailLine = if (locPct >= 0) {
+                            "全局 $semPct% · 细节 $locPct% · 色彩 $colPct%"
+                        } else {
+                            "款式 $semPct% · 色彩 $colPct%"
+                        }
                         Text(
-                            text = "款式 $semPct%  ·  色彩 $colPct%",
+                            text = detailLine,
                             color = MinimalPalette.Muted,
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     IconButton(onClick = onDismiss) {
@@ -608,10 +628,10 @@ fun MatchPreviewDialog(
                 )
 
                 Spacer(Modifier.height(12.dp))
-                Text(match.photo.displayName, color = MinimalPalette.Platinum, fontSize = 13.sp, maxLines = 1)
+                Text(match.photo.displayName, color = MinimalPalette.Platinum, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (match.photo.relativePath.isNotBlank()) {
                     Spacer(Modifier.height(2.dp))
-                    Text(match.photo.relativePath, color = MinimalPalette.Muted, fontSize = 11.sp, maxLines = 1)
+                    Text(match.photo.relativePath, color = MinimalPalette.Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
 
                 Spacer(Modifier.height(16.dp))
@@ -621,19 +641,21 @@ fun MatchPreviewDialog(
                 ) {
                     OutlinedButton(
                         onClick = onSearchWithThis,
-                        modifier = Modifier.weight(1f).height(46.dp),
+                        modifier = Modifier.weight(1f).height(48.dp),
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory)
                     ) {
                         Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("以此再搜", fontSize = 14.sp)
+                        Text("以此再搜", fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     Button(
                         onClick = onShare,
-                        modifier = Modifier.weight(1f).height(46.dp),
+                        modifier = Modifier.weight(1f).height(48.dp),
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MinimalPalette.Ivory,
                             contentColor = MinimalPalette.Ink
@@ -641,7 +663,7 @@ fun MatchPreviewDialog(
                     ) {
                         Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("发送给微信", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text("发给微信", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

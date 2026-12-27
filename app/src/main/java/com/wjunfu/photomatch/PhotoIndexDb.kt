@@ -34,6 +34,10 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     @Volatile
     private var memoryCache: List<IndexedPhoto>? = null
 
+    @Volatile
+    var upgradedFromLegacyModel: Boolean = false
+        private set
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -53,6 +57,9 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 3) {
+            upgradedFromLegacyModel = true
+        }
         db.execSQL("DROP TABLE IF EXISTS photos")
         onCreate(db)
         memoryCache = null
@@ -214,6 +221,6 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     companion object {
         private const val DB_NAME = "photomatch_index.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 }

@@ -52,13 +52,14 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/photomatch-release.jks" >> "$GITHUB_ENV"
           fi
 
-      - name: Download MobileNetV3-Large TFLite model
+      - name: Download DINOv2-Small INT8 ONNX model
         run: |
           mkdir -p app/src/main/assets
-          curl -fL "https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_large/float32/latest/mobilenet_v3_large.tflite" \
-            -o app/src/main/assets/mobilenet_v3_large.tflite
-          ls -lh app/src/main/assets/mobilenet_v3_large.tflite
-          test $(stat -c%s app/src/main/assets/mobilenet_v3_large.tflite) -gt 1000000
+          rm -f app/src/main/assets/mobilenet_v3_large.tflite
+          curl -fL "https://huggingface.co/ipsilondev/dinov2-small-onnx/resolve/main/model_quantized.onnx" \
+            -o app/src/main/assets/dinov2_small_int8.onnx
+          ls -lh app/src/main/assets/dinov2_small_int8.onnx
+          echo "43d7519c3706c5453f1e616923f34f5b7ecba2f97eb2111d7d0bac73b276f333  app/src/main/assets/dinov2_small_int8.onnx" | sha256sum -c -
 
       - name: Run unit tests and build signed release APK
         env:
@@ -88,16 +89,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          NOTES="### ${TAG} 极致简约美学重构版
-          - **全新极简取景器图标**：哑光曜石黑底 × 徕卡极细拉丝银取景框 × 磨砂玻璃镜环，全分辨率自适应图标
-          - **曜石黑 × 象牙白极简界面**：重构顶部栏为单行信息（标题 + 状态绿点 + 精简数量/离线状态）与 3 枚极细描边图标键，彻底消除折行与杂乱文字
-          - **留白画廊主视觉**：全新取景器居中画框 + 象牙白主按钮 / 极细描边次按钮 + 一行精简微信快搜入口 + 横向「最近照片」直点搜图条
-          - **流畅结果页与细节**：Apple 风格分段模式切换、大圆角满幅照片瀑布流、底部磨砂相似度角标与自动淡出悬浮状态胶囊
-          - **无损内更新**：保留全部已索引照片与相册范围设置，无需重新建库"
+          NOTES="### ${TAG} DINOv2 视觉内核 + 局部精排大升级
+          - **换核 Meta DINOv2-Small（25MB INT8 离线 ONNX）**：彻底替换 MobileNetV3 通用分类模型，大幅提升实物商品（家具/沙发/材质/缝线/造型）同款识别率，且安装包体积更轻巧
+          - **局部 Patch 二阶段精排（借鉴 AMES / ELViS）**：一阶段 15ms 召回全局 CLS + 前景显著性池化特征，二阶段自动对比 64 块局部细节特征最大互匹配，专治换角度、拉近特写与杂乱背景干扰
+          - **保比例预处理 + 左右镜像 Flip-TTA**：宽图/框选商品不再拉伸变形，同时匹配原图与水平镜像视角（专治贵妃位左右反角拍摄）
+          - **排版精修**：修复大系统字号下按钮折行截断、微信提示条换行及顶栏省略号问题
+          - **升级说明**：更换全新 DINOv2 视觉引擎后，首次打开会引导重新建立高精度本地索引（可仅勾选产品目录加速重建）"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" \
-              --title "${TAG} 以图找图（极致简约美学重构版）" \
+              --title "${TAG} 以图找图（DINOv2 局部精排高精准版）" \
               --notes "$NOTES"
           fi

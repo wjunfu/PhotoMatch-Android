@@ -134,12 +134,17 @@ class GalleryIndexer(
                 decodedQueue.close()
             }
 
-            // Consumer: feed prepared bitmaps into the embedder non-stop and batch-write to SQLite.
+            // Consumer: feed prepared bitmaps into DINOv2 (single pass) and batch-write to SQLite.
             for (item in decodedQueue) {
                 val bmp = item.bitmap
                 if (bmp != null) {
                     try {
-                        val features = engine.extractFeaturesFromBitmap(bmp, multiScaleCenter = true)
+                        val features = engine.extractFeaturesFromBitmap(
+                            bitmap = bmp,
+                            includeFlipTta = false,
+                            includeLocalPatches = false,
+                            forceLetterbox = false
+                        )
                         if (features != null) {
                             batch.add(
                                 IndexedPhoto(
@@ -164,7 +169,7 @@ class GalleryIndexer(
                     db.upsertBatch(batch)
                     batch.clear()
                     onProgress(IndexProgress(processed, total, newlyIndexed, db.count()))
-                } else if (processed % 8 == 0 || processed == total) {
+                } else if (processed % 4 == 0 || processed == total) {
                     onProgress(IndexProgress(processed, total, newlyIndexed, db.count() + batch.size))
                 }
             }
@@ -226,7 +231,7 @@ class GalleryIndexer(
     }
 
     companion object {
-        private const val BATCH_SIZE = 24
+        private const val BATCH_SIZE = 16
         private const val DECODER_WORKERS = 3
     }
 }

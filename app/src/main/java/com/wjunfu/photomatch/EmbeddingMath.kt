@@ -2,14 +2,15 @@ package com.wjunfu.photomatch
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 enum class SearchMode(val label: String, val semanticWeight: Float, val colorWeight: Float) {
-    BALANCED("智能综合", 0.78f, 0.22f),
-    SHAPE("侧重款式", 0.92f, 0.08f),
-    COLOR("侧重颜色", 0.55f, 0.45f)
+    BALANCED("智能综合", 0.86f, 0.14f),
+    SHAPE("侧重款式", 0.94f, 0.06f),
+    COLOR("侧重颜色", 0.58f, 0.42f)
 }
 
 data class NormalizedCropRect(
@@ -30,9 +31,21 @@ data class NormalizedCropRect(
     }
 }
 
+/**
+ * Spatial local descriptors extracted from DINOv2 patch tokens (8x8 = 64 regions)
+ * with foreground salience weights for AMES/ELViS-style Stage-2 local re-ranking.
+ */
+data class PatchSet(
+    val patches: Array<FloatArray>,
+    val weights: FloatArray
+)
+
 data class PhotoFeatures(
     val semantic: FloatArray,
-    val colorHist: FloatArray
+    val colorHist: FloatArray,
+    val flippedSemantic: FloatArray? = null,
+    val localPatches: PatchSet? = null,
+    val flippedLocalPatches: PatchSet? = null
 )
 
 data class IndexedPhoto(
@@ -50,7 +63,9 @@ data class SearchMatch(
     val photo: IndexedPhoto,
     val score: Float,
     val semanticScore: Float = score,
-    val colorScore: Float = 0f
+    val colorScore: Float = 0f,
+    val localScore: Float = -1f,
+    val isReranked: Boolean = false
 )
 
 data class BucketSummary(
@@ -61,6 +76,16 @@ data class BucketSummary(
 object EmbeddingMath {
 
     const val COLOR_HIST_SIZE = 48 // 24 hue + 12 saturation + 12 value
+    const val DINO_TOKENS = 257    // 1 CLS + 16x16 patches
+    const val DINO_DIM = 384
+    const val DINO_GLOBAL_DIM = DINO_DIM * 2 // 768 = [CLS || SalientPatchPool]
+
+    // Precomputed gentle Gaussian center prior over 16x16 patch grid.
+    private val CENTER_PRIOR_16X16 = FloatArray(256) { idx ->
+        val r = (idx / 16 - 7.5f) / 7.5f
+        val c = (idx % 16 - 7.5f) / 7.5f
+        (0.55 + 0.45 * exp(-(r * r + c * c) * 1.35)).toFloat()
+    }
 
     fun l2Normalize(vec: FloatArray): FloatArray {
         var sumSq = 0.0
@@ -70,6 +95,26 @@ object EmbeddingMath {
         val norm = sqrt(sumSq).toFloat()
         if (norm <= 1e-12f) return FloatArray(vec.size)
         return FloatArray(vec.size) { i -> vec[i] / norm }
+    }
+
+    fun l2NormalizeSlice(buf: FloatArray, offset: Int, length: Int): FloatArray {
+        var sumSq = 0.0
+        for (i in 0 until length) {
+            val v = buf[offset + i].toDouble()
+            sumSq += v * v
+        }
+        val norm = sqrt(sumSq).toFloat()
+        if (norm <= 1e-12f) return FloatArray(length)
+        return FloatArray(length) { i -> buf[offset + i] / norm }
+    }
+
+    fun dotProduct(a: FloatArray, b: FloatArray): Float {
+        val len = min(a.size, b.size)
+        var dot = 0.0
+        for (i in 0 until len) {
+            dot += a[i].toDouble() * b[i].toDouble()
+        }
+        return dot.toFloat()
     }
 
     fun blendNormalized(primary: FloatArray, secondary: FloatArray?, primaryWeight: Float = 0.65f): FloatArray {
@@ -99,6 +144,167 @@ object EmbeddingMath {
         val denom = sqrt(normA * normB)
         if (denom <= 1e-12) return 0f
         return (dot / denom).toFloat().coerceIn(-1f, 1f)
+    }
+
+    /**
+     * Extracts from DINOv2 `last_hidden_state` [257, 384]:
+     * 1) 768-d fused global descriptor: `[sqrt(0.60)*L2(CLS) || sqrt(0.40)*L2(SalientPatchPool)]`
+     *    where patch salience = `centerPrior * max(0.05, cos(patch, CLS))^2` so foreground
+     *    products (furniture, clothing, objects) dominate over uniform walls/backgrounds.
+     * 2) Optional 8x8 (64-region) spatial PatchSet for Stage-2 AMES/ELViS-style local re-ranking.
+     */
+    fun extractDinoFeatures(
+        flatTokens: FloatArray,
+        numTokens: Int = DINO_TOKENS,
+        dim: Int = DINO_DIM,
+        buildLocalPatches: Boolean = false
+    ): Pair<FloatArray, PatchSet?> {
+        require(flatTokens.size >= numTokens * dim && numTokens >= 2) {
+            "Unexpected DINOv2 token tensor size: ${flatTokens.size}"
+        }
+        val cls = l2NormalizeSlice(flatTokens, 0, dim)
+        val patchCount = numTokens - 1
+        val patchPool = FloatArray(dim)
+        val patchNorms = if (buildLocalPatches && patchCount == 256) Array(256) { FloatArray(0) } else null
+        val patchWeights = if (buildLocalPatches && patchCount == 256) FloatArray(256) else null
+
+        var weightSum = 0f
+        for (p in 0 until patchCount) {
+            val pVec = l2NormalizeSlice(flatTokens, (p + 1) * dim, dim)
+            val clsAlign = max(0.05f, dotProduct(pVec, cls))
+            val spatialPrior = if (patchCount == 256) CENTER_PRIOR_16X16[p] else 1.0f
+            val w = spatialPrior * clsAlign * clsAlign
+            weightSum += w
+            for (d in 0 until dim) {
+                patchPool[d] += pVec[d] * w
+            }
+            if (patchNorms != null && patchWeights != null) {
+                patchNorms[p] = pVec
+                patchWeights[p] = w
+            }
+        }
+        val patchDesc = if (weightSum > 1e-9f) l2Normalize(patchPool) else cls
+
+        // Concatenate weighted [CLS || SalientPatchPool] into 768-d unit vector so cosine
+        // equals 0.60 * cos(CLS) + 0.40 * cos(SalientPatchPool).
+        val clsScale = sqrt(0.60f)
+        val patchScale = sqrt(0.40f)
+        val global = FloatArray(dim * 2)
+        for (d in 0 until dim) {
+            global[d] = cls[d] * clsScale
+            global[dim + d] = patchDesc[d] * patchScale
+        }
+        val globalNorm = l2Normalize(global)
+
+        val localSet = if (patchNorms != null && patchWeights != null) {
+            // Pool 16x16 -> 8x8 (64 robust local regions) weighted by child salience.
+            val pooled = Array(64) { FloatArray(dim) }
+            val pooledW = FloatArray(64)
+            var totalW = 0f
+            var idx = 0
+            for (br in 0 until 8) {
+                for (bc in 0 until 8) {
+                    val acc = FloatArray(dim)
+                    var bw = 0f
+                    for (dr in 0..1) {
+                        for (dc in 0..1) {
+                            val pIdx = (br * 2 + dr) * 16 + (bc * 2 + dc)
+                            val w = patchWeights[pIdx]
+                            val vec = patchNorms[pIdx]
+                            bw += w
+                            for (d in 0 until dim) {
+                                acc[d] += vec[d] * w
+                            }
+                        }
+                    }
+                    pooled[idx] = l2Normalize(acc)
+                    pooledW[idx] = bw
+                    totalW += bw
+                    idx++
+                }
+            }
+            if (totalW > 1e-9f) {
+                for (i in 0 until 64) pooledW[i] /= totalW
+            } else {
+                for (i in 0 until 64) pooledW[i] = 1f / 64f
+            }
+            PatchSet(patches = pooled, weights = pooledW)
+        } else {
+            null
+        }
+
+        return globalNorm to localSet
+    }
+
+    /**
+     * Salience-weighted Bidirectional MaxSim (Chamfer) similarity between two local PatchSets
+     * (inspired by AMES / ELViS / ColBERT). Matches corresponding product parts (armrests,
+     * stitching, textures, legs) regardless of viewpoint shift, crop, or background clutter.
+     */
+    fun computeLocalPatchSimilarity(
+        query: PatchSet,
+        candidate: PatchSet,
+        asymmetricForCrop: Boolean = false
+    ): Float {
+        val qSize = query.patches.size
+        val cSize = candidate.patches.size
+        if (qSize == 0 || cSize == 0) return 0f
+
+        val qMax = FloatArray(qSize)
+        val cMax = FloatArray(cSize)
+        for (i in 0 until qSize) {
+            val qi = query.patches[i]
+            var bestQ = 0f
+            for (j in 0 until cSize) {
+                val sim = dotProduct(qi, candidate.patches[j]).coerceIn(0f, 1f)
+                if (sim > bestQ) bestQ = sim
+                if (sim > cMax[j]) cMax[j] = sim
+            }
+            qMax[i] = bestQ
+        }
+
+        var fwd = 0f
+        var fwdW = 0f
+        for (i in 0 until qSize) {
+            val w = query.weights.getOrElse(i) { 1f / qSize }
+            fwd += qMax[i] * w
+            fwdW += w
+        }
+        val fwdScore = if (fwdW > 1e-9f) fwd / fwdW else 0f
+
+        var bwd = 0f
+        var bwdW = 0f
+        for (j in 0 until cSize) {
+            val w = candidate.weights.getOrElse(j) { 1f / cSize }
+            bwd += cMax[j] * w
+            bwdW += w
+        }
+        val bwdScore = if (bwdW > 1e-9f) bwd / bwdW else 0f
+
+        val fwdRatio = if (asymmetricForCrop) 0.82f else 0.58f
+        return (fwdScore * fwdRatio + bwdScore * (1f - fwdRatio)).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Stage-2 score fusion combining DINOv2 global similarity, local Patch MaxSim similarity,
+     * and center-weighted HSV color similarity.
+     */
+    fun fuseRerankedScore(
+        semanticScore: Float,
+        localPatchScore: Float,
+        colorScore: Float,
+        hasColor: Boolean,
+        mode: SearchMode
+    ): Float {
+        if (!hasColor) {
+            val wSem = if (mode == SearchMode.SHAPE) 0.46f else 0.52f
+            return (semanticScore * wSem + localPatchScore * (1f - wSem)).coerceIn(0f, 1f)
+        }
+        return when (mode) {
+            SearchMode.BALANCED -> (0.48f * semanticScore + 0.40f * localPatchScore + 0.12f * colorScore)
+            SearchMode.SHAPE -> (0.44f * semanticScore + 0.51f * localPatchScore + 0.05f * colorScore)
+            SearchMode.COLOR -> (0.34f * semanticScore + 0.28f * localPatchScore + 0.38f * colorScore)
+        }.coerceIn(0f, 1f)
     }
 
     /**
@@ -142,7 +348,6 @@ object EmbeddingMath {
                 val v = maxC
 
                 val weight = if (x in xMin..xMax && y in yMin..yMax) 2.5f else 1.0f
-                // Circular linear interpolation across adjacent hue bins + strong hue weight for saturated pixels.
                 val huePos = (hue / 360f) * 24f
                 val h0 = huePos.toInt().coerceIn(0, 23)
                 val h1 = (h0 + 1) % 24
@@ -181,27 +386,35 @@ object EmbeddingMath {
     fun rankTopK(
         query: FloatArray,
         candidates: List<IndexedPhoto>,
-        topK: Int = 30,
+        topK: Int = 36,
         minScore: Float = 0.25f,
         queryColor: FloatArray = FloatArray(0),
+        queryFlipped: FloatArray? = null,
         mode: SearchMode = SearchMode.BALANCED,
         excludeMediaId: Long? = null
     ): List<SearchMatch> {
         if (query.isEmpty() || candidates.isEmpty() || topK <= 0) return emptyList()
         val qNorm = l2Normalize(query)
+        val qFlipNorm = if (queryFlipped != null && queryFlipped.size == qNorm.size) {
+            l2Normalize(queryFlipped)
+        } else {
+            null
+        }
         val qColorNorm = if (queryColor.isNotEmpty()) l2Normalize(queryColor) else FloatArray(0)
         val matches = ArrayList<SearchMatch>(candidates.size)
 
         for (item in candidates) {
             if (excludeMediaId != null && item.mediaId == excludeMediaId) continue
             if (item.embedding.size != qNorm.size) continue
-            val sem = cosineSimilarity(qNorm, item.embedding)
+            val semOrig = cosineSimilarity(qNorm, item.embedding)
+            val semFlip = if (qFlipNorm != null) cosineSimilarity(qFlipNorm, item.embedding) else -1f
+            val sem = max(semOrig, semFlip).coerceIn(0f, 1f)
             val hasColor = qColorNorm.isNotEmpty() && item.colorHist.size == qColorNorm.size
-            val col = if (hasColor) cosineSimilarity(qColorNorm, item.colorHist) else 0f
+            val col = if (hasColor) cosineSimilarity(qColorNorm, item.colorHist).coerceIn(0f, 1f) else 0f
             val finalScore = if (hasColor) {
                 (sem * mode.semanticWeight + col * mode.colorWeight).coerceIn(0f, 1f)
             } else {
-                sem.coerceIn(0f, 1f)
+                sem
             }
             if (finalScore >= minScore) {
                 matches.add(
@@ -219,7 +432,7 @@ object EmbeddingMath {
     }
 
     /**
-     * Compares two semantic version strings (e.g. "v1.2.0" vs "1.1.0").
+     * Compares two semantic version strings (e.g. "v1.3.0" vs "1.2.0").
      * Returns > 0 if remote > current, 0 if equal, < 0 if remote < current.
      */
     fun compareSemVer(remote: String, current: String): Int {

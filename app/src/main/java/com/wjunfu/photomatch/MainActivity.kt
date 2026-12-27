@@ -212,8 +212,10 @@ private fun PhotoMatchScreen(
     var searchMode by remember { mutableStateOf(SearchMode.BALANCED) }
     var minScoreThreshold by remember { mutableFloatStateOf(0.28f) }
     var isSearching by remember { mutableStateOf(false) }
+    var isReranking by remember { mutableStateOf(false) }
     var searchMs by remember { mutableLongStateOf(0L) }
     var results by remember { mutableStateOf<List<SearchMatch>>(emptyList()) }
+    var activeSearchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     // Auto-dismissing minimalist toast message
     var toastMessage by remember { mutableStateOf<String?>(null) }
@@ -258,9 +260,12 @@ private fun PhotoMatchScreen(
         filterBuckets: Set<String> = selectedFilterBuckets,
         mode: SearchMode = searchMode,
         minScore: Float = minScoreThreshold,
-        excludeId: Long? = queryExcludeId
+        excludeId: Long? = queryExcludeId,
+        crop: NormalizedCropRect = queryCrop
     ) {
-        scope.launch {
+        activeSearchJob?.cancel()
+        activeSearchJob = scope.launch {
+            isReranking = false
             val t0 = System.currentTimeMillis()
             val (matches, err) = withContext(Dispatchers.IO) {
                 val candidates = db.loadAll(filterBuckets.ifEmpty { null })
@@ -273,6 +278,7 @@ private fun PhotoMatchScreen(
                         topK = 36,
                         minScore = minScore,
                         queryColor = features.colorHist,
+                        queryFlipped = features.flippedSemantic,
                         mode = mode,
                         excludeMediaId = excludeId
                     ) to null
@@ -282,6 +288,20 @@ private fun PhotoMatchScreen(
             results = matches
             multiSelectedIds = emptySet()
             err?.let { showToast(it) }
+
+            // Stage-2: AMES/ELViS-style Local Patch MaxSim Re-ranking over Top-20
+            if (features.localPatches != null && matches.size > 1) {
+                isReranking = true
+                val refined = engine.rerankTopMatches(
+                    queryFeatures = features,
+                    initialMatches = matches,
+                    mode = mode,
+                    isCroppedQuery = !crop.isFullFrame()
+                )
+                results = refined
+                searchMs = System.currentTimeMillis() - t0
+                isReranking = false
+            }
         }
     }
 
@@ -290,15 +310,17 @@ private fun PhotoMatchScreen(
         crop: NormalizedCropRect = NormalizedCropRect(),
         excludeId: Long? = null
     ) {
+        activeSearchJob?.cancel()
         queryUri = uri
         queryCrop = crop
         queryExcludeId = excludeId
         isSearching = true
+        isReranking = false
         multiSelectedIds = emptySet()
-        scope.launch {
+        activeSearchJob = scope.launch {
             val t0 = System.currentTimeMillis()
             val (feats, matches, err) = withContext(Dispatchers.IO) {
-                val extracted = engine.extractFeaturesFromUri(uri, crop)
+                val extracted = engine.extractFeaturesFromUri(uri, crop, forQuery = true)
                 if (extracted == null) {
                     Triple(null, emptyList<SearchMatch>(), "无法解析该图片")
                 } else {
@@ -312,6 +334,7 @@ private fun PhotoMatchScreen(
                             topK = 36,
                             minScore = minScoreThreshold,
                             queryColor = extracted.colorHist,
+                            queryFlipped = extracted.flippedSemantic,
                             mode = searchMode,
                             excludeMediaId = excludeId
                         )
@@ -324,6 +347,20 @@ private fun PhotoMatchScreen(
             results = matches
             isSearching = false
             err?.let { showToast(it) }
+
+            // Stage-2: Local Patch Re-ranking automatically sharpens Top-20 rankings
+            if (feats != null && feats.localPatches != null && matches.size > 1) {
+                isReranking = true
+                val refined = engine.rerankTopMatches(
+                    queryFeatures = feats,
+                    initialMatches = matches,
+                    mode = searchMode,
+                    isCroppedQuery = !crop.isFullFrame()
+                )
+                results = refined
+                searchMs = System.currentTimeMillis() - t0
+                isReranking = false
+            }
         }
     }
 
@@ -422,7 +459,14 @@ private fun PhotoMatchScreen(
             refreshStats()
             val cnt = withContext(Dispatchers.IO) { db.count() }
             if (cnt == 0) {
-                if (!folderPrefs.hasConfiguredFolders()) openFolderPicker() else startSync()
+                if (db.upgradedFromLegacyModel) {
+                    showToast("已升级 DINOv2 视觉引擎，请选目录或开始重建高精度索引")
+                    openFolderPicker()
+                } else if (!folderPrefs.hasConfiguredFolders()) {
+                    openFolderPicker()
+                } else {
+                    startSync()
+                }
             } else {
                 withContext(Dispatchers.IO) { db.loadAll() }
             }
@@ -456,7 +500,7 @@ private fun PhotoMatchScreen(
                 .fillMaxSize()
                 .padding(horizontal = 18.dp)
         ) {
-            // Minimalist Editorial Header — single line, zero wrap
+            // Minimalist Editorial Header — single line, zero wrap/truncation
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -467,7 +511,7 @@ private fun PhotoMatchScreen(
                     Text(
                         text = "以图找图",
                         color = MinimalPalette.Ivory,
-                        fontSize = 23.sp,
+                        fontSize = 22.sp,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = (-0.4).sp,
                         maxLines = 1
@@ -481,9 +525,9 @@ private fun PhotoMatchScreen(
                                 .background(if (isIndexing) MinimalPalette.UpdateDot else MinimalPalette.ReadyDot)
                         )
                         Spacer(Modifier.width(6.dp))
-                        val scopeText = if (indexedBucketScope.isEmpty()) "全相册" else "${indexedBucketScope.size} 个目录"
+                        val scopeText = if (indexedBucketScope.isEmpty()) "全相册" else "${indexedBucketScope.size}目录"
                         Text(
-                            text = "$formattedCount 张 · $scopeText · 本地离线",
+                            text = "$formattedCount 张 · $scopeText · 离线",
                             color = MinimalPalette.Muted,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -492,6 +536,7 @@ private fun PhotoMatchScreen(
                     }
                 }
 
+                Spacer(Modifier.width(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MinimalIconButton(
                         icon = Icons.Default.FolderOpen,
@@ -541,6 +586,8 @@ private fun PhotoMatchScreen(
                             text = "新版本 ${upd.versionTag} 已就绪，点击应用内直接升级",
                             color = MinimalPalette.Ivory,
                             fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -560,11 +607,11 @@ private fun PhotoMatchScreen(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         val txt = if (prog != null && prog.total > 0) {
-                            "正在本地提取特征  ${prog.processed} / ${prog.total}"
+                            "DINOv2 本地提取特征  ${prog.processed} / ${prog.total}"
                         } else {
                             "正在扫描新增照片…"
                         }
-                        Text(txt, color = MinimalPalette.Platinum, fontSize = 12.sp)
+                        Text(txt, color = MinimalPalette.Platinum, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(8.dp))
                         if (prog != null && prog.total > 0) {
                             LinearProgressIndicator(
@@ -610,15 +657,16 @@ private fun PhotoMatchScreen(
                         )
                         Spacer(Modifier.height(20.dp))
                         Button(
-                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            modifier = Modifier.fillMaxWidth().height(50.dp),
                             shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MinimalPalette.Ivory,
                                 contentColor = MinimalPalette.Ink
                             ),
                             onClick = { galleryPermLauncher.launch(galleryPermission) }
                         ) {
-                            Text("允许访问并选择目录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text("允许访问并选择目录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -660,35 +708,39 @@ private fun PhotoMatchScreen(
                             )
                         )
                         .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(26.dp))
-                        .padding(horizontal = 22.dp, vertical = 28.dp)
+                        .padding(horizontal = 20.dp, vertical = 26.dp)
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        ViewfinderMark(modifier = Modifier.size(62.dp))
-                        Spacer(Modifier.height(18.dp))
+                        ViewfinderMark(modifier = Modifier.size(60.dp))
+                        Spacer(Modifier.height(16.dp))
                         Text(
                             text = "以图搜图 · 毫秒锁定",
                             color = MinimalPalette.Ivory,
                             fontSize = 19.sp,
                             fontWeight = FontWeight.SemiBold,
-                            letterSpacing = (-0.2).sp
+                            letterSpacing = (-0.2).sp,
+                            maxLines = 1
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "支持框选主体、款式与色彩融合匹配",
+                            text = "DINOv2 视觉内核 · 局部细节二阶段精排",
                             color = MinimalPalette.Muted,
-                            fontSize = 13.sp
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(Modifier.height(24.dp))
+                        Spacer(Modifier.height(22.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Button(
-                                modifier = Modifier.weight(1f).height(48.dp),
+                                modifier = Modifier.weight(1f).height(50.dp),
                                 shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MinimalPalette.Ivory,
                                     contentColor = MinimalPalette.Ink
@@ -701,11 +753,19 @@ private fun PhotoMatchScreen(
                             ) {
                                 Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("从相册选图", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = "相册选图",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             OutlinedButton(
-                                modifier = Modifier.weight(1f).height(48.dp),
+                                modifier = Modifier.weight(1f).height(50.dp),
                                 shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                                 colors = ButtonDefaults.outlinedButtonColors(
                                     containerColor = MinimalPalette.SurfaceAlt,
@@ -721,15 +781,22 @@ private fun PhotoMatchScreen(
                             ) {
                                 Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("拍照搜图", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = "拍照搜图",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
                 }
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
 
-                // Subtle single-line WeChat share pill
+                // Subtle strictly-single-line WeChat share pill
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(100.dp),
@@ -737,17 +804,20 @@ private fun PhotoMatchScreen(
                     border = BorderStroke(0.6.dp, Color(0xFF1F1F25))
                 ) {
                     Text(
-                        text = "微信长按图片 → 分享到「以图找图」即可直达搜同款",
+                        text = "微信长按图片 → 分享到「以图找图」直接搜",
                         color = MinimalPalette.Muted,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
                 }
 
                 // Editorial recent gallery strip (tap any photo to find similar)
                 if (recentPhotos.isNotEmpty()) {
-                    Spacer(Modifier.height(22.dp))
+                    Spacer(Modifier.height(20.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -844,13 +914,26 @@ private fun PhotoMatchScreen(
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                val cropTag = if (queryCrop.isFullFrame()) "全图检索" else "已框选主体"
-                                Text(cropTag, color = MinimalPalette.Ivory, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                val cropTag = if (queryCrop.isFullFrame()) "全图检索 · DINOv2" else "已框选主体 · DINOv2"
+                                Text(
+                                    text = cropTag,
+                                    color = MinimalPalette.Ivory,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 Spacer(Modifier.height(2.dp))
-                                val sub = if (isSearching) "匹配中…" else "找到 ${results.size} 张 · ${searchMs}ms"
-                                Text(sub, color = MinimalPalette.Muted, fontSize = 12.sp)
+                                val hasReranked = results.any { it.isReranked }
+                                val sub = when {
+                                    isSearching -> "DINOv2 提取特征中…"
+                                    isReranking -> "找到 ${results.size} 张 · 局部细节精排中…"
+                                    hasReranked -> "找到 ${results.size} 张 · 细节已精排"
+                                    else -> "找到 ${results.size} 张 · ${searchMs}ms"
+                                }
+                                Text(sub, color = MinimalPalette.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            if (isSearching) {
+                            if (isSearching || isReranking) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(18.dp),
                                     strokeWidth = 2.dp,
@@ -871,13 +954,16 @@ private fun PhotoMatchScreen(
                                     ) {
                                         Icon(Icons.Default.Crop, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(14.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("框选", color = MinimalPalette.Ivory, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                        Text("框选", color = MinimalPalette.Ivory, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                                     }
                                 }
                                 Spacer(Modifier.width(4.dp))
                                 IconButton(
                                     modifier = Modifier.size(34.dp),
                                     onClick = {
+                                        activeSearchJob?.cancel()
+                                        isSearching = false
+                                        isReranking = false
                                         queryUri = null
                                         queryFeatures = null
                                         queryCrop = NormalizedCropRect()
