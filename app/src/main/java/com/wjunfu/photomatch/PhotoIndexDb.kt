@@ -35,6 +35,9 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     private var memoryCache: List<IndexedPhoto>? = null
 
     @Volatile
+    private var cachedGalleryMean: FloatArray? = null
+
+    @Volatile
     var upgradedFromLegacyModel: Boolean = false
         private set
 
@@ -49,7 +52,8 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 relative_path TEXT NOT NULL,
                 date_modified INTEGER NOT NULL,
                 embedding BLOB NOT NULL,
-                color_hist BLOB NOT NULL
+                color_hist BLOB NOT NULL,
+                regions BLOB NOT NULL
             )
             """.trimIndent()
         )
@@ -57,16 +61,17 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 3) {
+        if (oldVersion < DB_VERSION) {
             upgradedFromLegacyModel = true
         }
         db.execSQL("DROP TABLE IF EXISTS photos")
         onCreate(db)
-        memoryCache = null
+        invalidateCache()
     }
 
     fun invalidateCache() {
         memoryCache = null
+        cachedGalleryMean = null
     }
 
     fun getIndexedTimestamps(): Map<Long, Long> {
@@ -94,13 +99,14 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                     put("date_modified", item.dateModified)
                     put("embedding", EmbeddingMath.toByteArray(item.embedding))
                     put("color_hist", EmbeddingMath.toByteArray(item.colorHist))
+                    put("regions", EmbeddingMath.packRegions(item.regions))
                 }
                 db.insertWithOnConflict("photos", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
-            memoryCache = null
+            invalidateCache()
         }
     }
 
@@ -115,17 +121,20 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
-            memoryCache = null
+            invalidateCache()
         }
     }
 
     /**
      * Loads all indexed photos using an in-memory cache so repeated searches run
-     * in ~10-30ms without hitting SQLite or deserializing BLOBs every time.
+     * in ~15-30ms without hitting SQLite or deserializing BLOBs every time.
      */
     fun loadAll(selectedBuckets: Set<String>? = null): List<IndexedPhoto> {
         val all = memoryCache ?: synchronized(this) {
-            memoryCache ?: loadAllFromDisk().also { memoryCache = it }
+            memoryCache ?: loadAllFromDisk().also { loaded ->
+                memoryCache = loaded
+                cachedGalleryMean = EmbeddingMath.computeGalleryMean(loaded)
+            }
         }
         return if (selectedBuckets.isNullOrEmpty()) {
             all
@@ -134,10 +143,22 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         }
     }
 
+    /**
+     * Returns the cached gallery domain mean vector `mu` for Gallery Mean Centering.
+     */
+    fun getGalleryMean(): FloatArray? {
+        val existing = cachedGalleryMean
+        if (existing != null) return existing.ifEmpty { null }
+        val all = loadAll()
+        val mean = EmbeddingMath.computeGalleryMean(all)
+        cachedGalleryMean = mean
+        return mean.ifEmpty { null }
+    }
+
     private fun loadAllFromDisk(): List<IndexedPhoto> {
         val list = ArrayList<IndexedPhoto>()
         readableDatabase.rawQuery(
-            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist FROM photos",
+            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist, regions FROM photos",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -150,7 +171,8 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                         relativePath = c.getString(4),
                         dateModified = c.getLong(5),
                         embedding = EmbeddingMath.fromByteArray(c.getBlob(6)),
-                        colorHist = EmbeddingMath.fromByteArray(c.getBlob(7))
+                        colorHist = EmbeddingMath.fromByteArray(c.getBlob(7)),
+                        regions = EmbeddingMath.unpackRegions(c.getBlob(8))
                     )
                 )
             }
@@ -186,7 +208,7 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         }
         val list = ArrayList<IndexedPhoto>(limit)
         readableDatabase.rawQuery(
-            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist FROM photos ORDER BY date_modified DESC LIMIT ?",
+            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist, regions FROM photos ORDER BY date_modified DESC LIMIT ?",
             arrayOf(limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
@@ -199,7 +221,8 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                         relativePath = c.getString(4),
                         dateModified = c.getLong(5),
                         embedding = EmbeddingMath.fromByteArray(c.getBlob(6)),
-                        colorHist = EmbeddingMath.fromByteArray(c.getBlob(7))
+                        colorHist = EmbeddingMath.fromByteArray(c.getBlob(7)),
+                        regions = EmbeddingMath.unpackRegions(c.getBlob(8))
                     )
                 )
             }
@@ -216,11 +239,11 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     fun clearAll() {
         writableDatabase.delete("photos", null, null)
-        memoryCache = null
+        invalidateCache()
     }
 
     companion object {
         private const val DB_NAME = "photomatch_index.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
     }
 }

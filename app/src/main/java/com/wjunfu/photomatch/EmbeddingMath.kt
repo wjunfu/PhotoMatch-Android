@@ -6,6 +6,8 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 enum class SearchMode(val label: String, val semanticWeight: Float, val colorWeight: Float) {
@@ -23,6 +25,8 @@ data class NormalizedCropRect(
     fun isFullFrame(): Boolean =
         left <= 0.01f && top <= 0.01f && right >= 0.99f && bottom >= 0.99f
 
+    fun area(): Float = max(0f, right - left) * max(0f, bottom - top)
+
     fun normalized(): NormalizedCropRect {
         val l = left.coerceIn(0f, 0.95f)
         val t = top.coerceIn(0f, 0.95f)
@@ -33,9 +37,9 @@ data class NormalizedCropRect(
 }
 
 /**
- * Full 16x16 (or gridSize x gridSize) DINOv2 spatial local descriptors with
- * border-contrast foreground salience weights for cluttered-scene object presence
- * detection and 2D spatial geometric coherence verification.
+ * Spatial DINOv3 patch descriptors (14x14 at 224px or 16x16 at 256px)
+ * with foreground salience weights for cluttered-scene object detection,
+ * 2D geometric coherence verification, and Stage-3 bounding-box localization.
  */
 data class PatchSet(
     val patches: Array<FloatArray>,
@@ -48,18 +52,42 @@ data class PatchSet(
 data class LocalMatchResult(
     val combinedScore: Float,
     val presenceScore: Float,
-    val geometryScore: Float
+    val geometryScore: Float,
+    val localizedCandidateBox: NormalizedCropRect? = null
+)
+
+data class DinoExtracted(
+    val global768: FloatArray,
+    val patchSummary384: FloatArray,
+    val patchSubRegions384: List<FloatArray>,
+    val localPatches: PatchSet?
+)
+
+/**
+ * Compact multi-region descriptors stored per indexed gallery photo:
+ * - `regions768`: 1..2 real cropped DINOv3 768-d embeddings (e.g. auto-detected subject,
+ *   or Left/Right 62% showroom halves for wide photos).
+ * - `patchSubs384`: 4 Gram-anchored spatial sub-region 384-d embeddings (Left/Right/Top/Bottom)
+ *   extracted for free from Pass 1's 14x14 DINOv3 spatial patch grid.
+ */
+data class PhotoRegions(
+    val regions768: List<FloatArray> = emptyList(),
+    val patchSubs384: List<FloatArray> = emptyList()
 )
 
 data class PhotoFeatures(
     val semantic: FloatArray,
     val colorHist: FloatArray,
+    val patchSummary384: FloatArray = FloatArray(0),
     val flippedSemantic: FloatArray? = null,
     val autoSubjectSemantic: FloatArray? = null,
     val autoSubjectFlippedSemantic: FloatArray? = null,
     val autoDetectedBox: NormalizedCropRect? = null,
     val localPatches: PatchSet? = null,
-    val flippedLocalPatches: PatchSet? = null
+    val flippedLocalPatches: PatchSet? = null,
+    val extraQueryVectors768: List<FloatArray> = emptyList(),
+    val extraLocalPatchSets: List<PatchSet> = emptyList(),
+    val regions: PhotoRegions = PhotoRegions()
 )
 
 data class IndexedPhoto(
@@ -70,7 +98,8 @@ data class IndexedPhoto(
     val relativePath: String,
     val dateModified: Long,
     val embedding: FloatArray,
-    val colorHist: FloatArray = FloatArray(0)
+    val colorHist: FloatArray = FloatArray(0),
+    val regions: PhotoRegions = PhotoRegions()
 )
 
 data class SearchMatch(
@@ -80,7 +109,11 @@ data class SearchMatch(
     val colorScore: Float = 0f,
     val localScore: Float = -1f,
     val geometryScore: Float = -1f,
-    val isReranked: Boolean = false
+    val zoomVerifyScore: Float = -1f,
+    val localizedBox: NormalizedCropRect? = null,
+    val isReranked: Boolean = false,
+    val isZoomVerified: Boolean = false,
+    val fromQueryExpansion: Boolean = false
 )
 
 data class BucketSummary(
@@ -90,17 +123,18 @@ data class BucketSummary(
 
 object EmbeddingMath {
 
-    const val COLOR_HIST_SIZE = 48 // 24 hue + 12 saturation + 12 value
-    const val DINO_TOKENS = 257    // 1 CLS + 16x16 patches
-    const val DINO_GRID = 16
+    const val COLOR_HIST_SIZE = 48    // 24 hue + 12 saturation + 12 value
     const val DINO_DIM = 384
     const val DINO_GLOBAL_DIM = DINO_DIM * 2 // 768 = [CLS || SalientPatchPool]
+    const val DINO_REGISTER_TOKENS = 4
+    const val DINO_PATCH_OFFSET = 1 + DINO_REGISTER_TOKENS // token 0 = CLS, 1..4 = registers, 5.. = spatial patches
+    const val MEAN_CENTER_ALPHA = 0.85f
 
-    // Precomputed gentle Gaussian center prior over 16x16 patch grid.
-    private val CENTER_PRIOR_16X16 = FloatArray(256) { idx ->
-        val r = (idx / 16 - 7.5f) / 7.5f
-        val c = (idx % 16 - 7.5f) / 7.5f
-        (0.55 + 0.45 * exp(-(r * r + c * c) * 1.35)).toFloat()
+    private fun centerPrior(gridSize: Int, idx: Int): Float {
+        val half = (gridSize - 1) / 2f
+        val r = (idx / gridSize - half) / max(1f, half)
+        val c = (idx % gridSize - half) / max(1f, half)
+        return (0.55 + 0.45 * exp(-(r * r + c * c) * 1.35)).toFloat()
     }
 
     fun l2Normalize(vec: FloatArray): FloatArray {
@@ -163,37 +197,75 @@ object EmbeddingMath {
     }
 
     /**
-     * Extracts from DINOv2 `last_hidden_state` [257, 384]:
-     * 1) 768-d fused global descriptor `[sqrt(0.60)*L2(CLS) || sqrt(0.40)*L2(SalientPatchPool)]`
-     *    (100% compatible with existing DB_VERSION=3 SQLite embeddings).
-     * 2) Optional high-resolution 16x16 (256-patch) PatchSet with border-contrast foreground
-     *    weights for cluttered-scene object presence & 2D geometric coherence verification.
-     *    When `foregroundOnlyForQuery` is true, keeps only the top foreground product patches
-     *    (dropping background walls/floors/chat borders) so Stage-2 searches strictly for the
-     *    product's appearance inside cluttered real-world photos.
+     * Computes the gallery domain mean vector `mu` for Gallery Mean Centering (removes
+     * shared showroom/floor/indoor-lighting bias so cosine measures pure product differences).
      */
-    fun extractDinoFeatures(
+    fun computeGalleryMean(candidates: List<IndexedPhoto>, dim: Int = DINO_GLOBAL_DIM): FloatArray {
+        if (candidates.size < 8) return FloatArray(0)
+        val acc = DoubleArray(dim)
+        var used = 0
+        for (item in candidates) {
+            if (item.embedding.size != dim) continue
+            for (d in 0 until dim) acc[d] += item.embedding[d].toDouble()
+            used++
+        }
+        if (used < 8) return FloatArray(0)
+        val mean = FloatArray(dim) { d -> (acc[d] / used).toFloat() }
+        return mean
+    }
+
+    /**
+     * Soft mean centering: `L2(vec - alpha * galleryMean)`.
+     * Preserves directional similarity while removing shared domain background bias.
+     */
+    fun applySoftMeanCentering(
+        vec: FloatArray,
+        galleryMean: FloatArray?,
+        alpha: Float = MEAN_CENTER_ALPHA
+    ): FloatArray {
+        if (galleryMean == null || galleryMean.size != vec.size) return l2Normalize(vec)
+        val centered = FloatArray(vec.size) { i -> vec[i] - alpha * galleryMean[i] }
+        return l2Normalize(centered)
+    }
+
+    /**
+     * Extracts from Meta DINOv3 `last_hidden_state` [1, 1 + 4 + G*G, 384]:
+     * - Token 0: CLS
+     * - Tokens 1..4: 4 Register tokens (skipped for spatial grid)
+     * - Tokens 5..: G x G Gram-anchored RoPE spatial patch tokens (14x14 at 224px, 16x16 at 256px)
+     *
+     * Produces:
+     * 1) 768-d global descriptor `[sqrt(0.60)*L2(CLS) || sqrt(0.40)*L2(SalientPatchPool)]`
+     * 2) 4 free spatial sub-region descriptors (Left/Right/Top/Bottom halves, 384-d each)
+     * 3) Optional high-res spatial PatchSet (foreground-filtered for queries; full GxG for candidates)
+     */
+    fun extractDinoV3Features(
         flatTokens: FloatArray,
-        numTokens: Int = DINO_TOKENS,
+        gridSize: Int,
         dim: Int = DINO_DIM,
+        patchOffset: Int = DINO_PATCH_OFFSET,
+        buildSubRegions: Boolean = false,
         buildLocalPatches: Boolean = false,
         foregroundOnlyForQuery: Boolean = false,
         isManuallyCropped: Boolean = false
-    ): Pair<FloatArray, PatchSet?> {
-        require(flatTokens.size >= numTokens * dim && numTokens >= 2) {
-            "Unexpected DINOv2 token tensor size: ${flatTokens.size}"
+    ): DinoExtracted {
+        val patchCount = gridSize * gridSize
+        val expectedTokens = patchOffset + patchCount
+        require(flatTokens.size >= expectedTokens * dim && gridSize >= 4) {
+            "Unexpected DINOv3 token tensor size: ${flatTokens.size}, expected >= ${expectedTokens * dim}"
         }
+
         val cls = l2NormalizeSlice(flatTokens, 0, dim)
-        val patchCount = numTokens - 1
         val patchPool = FloatArray(dim)
-        val allPatchNorms = if (buildLocalPatches && patchCount == 256) Array(256) { FloatArray(0) } else null
-        val clsAligns = if (buildLocalPatches && patchCount == 256) FloatArray(256) else null
+        val needAllPatches = buildLocalPatches || buildSubRegions
+        val allPatchNorms = if (needAllPatches) Array(patchCount) { FloatArray(0) } else null
+        val clsAligns = if (needAllPatches) FloatArray(patchCount) else null
 
         var weightSum = 0f
         for (p in 0 until patchCount) {
-            val pVec = l2NormalizeSlice(flatTokens, (p + 1) * dim, dim)
+            val pVec = l2NormalizeSlice(flatTokens, (patchOffset + p) * dim, dim)
             val clsAlign = max(0.05f, dotProduct(pVec, cls))
-            val spatialPrior = if (patchCount == 256) CENTER_PRIOR_16X16[p] else 1.0f
+            val spatialPrior = centerPrior(gridSize, p)
             val w = spatialPrior * clsAlign * clsAlign
             weightSum += w
             for (d in 0 until dim) {
@@ -204,39 +276,63 @@ object EmbeddingMath {
                 clsAligns[p] = clsAlign
             }
         }
-        val patchDesc = if (weightSum > 1e-9f) l2Normalize(patchPool) else cls
+        val patchSummary = if (weightSum > 1e-9f) l2Normalize(patchPool) else cls
 
-        // Concatenate weighted [CLS || SalientPatchPool] into 768-d unit vector
         val clsScale = sqrt(0.60f)
         val patchScale = sqrt(0.40f)
         val global = FloatArray(dim * 2)
         for (d in 0 until dim) {
             global[d] = cls[d] * clsScale
-            global[dim + d] = patchDesc[d] * patchScale
+            global[dim + d] = patchSummary[d] * patchScale
         }
         val globalNorm = l2Normalize(global)
 
-        val localSet = if (allPatchNorms != null && clsAligns != null) {
-            val fgScores = computeForegroundScores16x16(
+        // Extract 4 Gram-anchored spatial sub-regions (Left, Right, Top, Bottom 58% bands)
+        val subRegions = if (buildSubRegions && allPatchNorms != null && clsAligns != null) {
+            val bandEnd = ((gridSize * 0.58f).roundToInt()).coerceIn(2, gridSize - 1)
+            val bandStart = (gridSize - bandEnd).coerceIn(1, gridSize - 2)
+            fun poolBox(r0: Int, r1: Int, c0: Int, c1: Int): FloatArray {
+                val acc = FloatArray(dim)
+                for (r in r0 until r1) {
+                    for (c in c0 until c1) {
+                        val idx = r * gridSize + c
+                        val vec = allPatchNorms[idx]
+                        val w = max(0.1f, clsAligns[idx])
+                        for (d in 0 until dim) acc[d] += vec[d] * w
+                    }
+                }
+                return l2Normalize(acc)
+            }
+            listOf(
+                poolBox(0, gridSize, 0, bandEnd),            // Left half
+                poolBox(0, gridSize, bandStart, gridSize),   // Right half
+                poolBox(0, bandEnd, 0, gridSize),            // Top half
+                poolBox(bandStart, gridSize, 0, gridSize)    // Bottom half
+            )
+        } else {
+            emptyList()
+        }
+
+        val localSet = if (buildLocalPatches && allPatchNorms != null && clsAligns != null) {
+            val fgScores = computeForegroundScoresGrid(
                 patches = allPatchNorms,
                 clsAligns = clsAligns,
+                gridSize = gridSize,
                 dim = dim,
                 useBorderContrast = !isManuallyCropped
             )
             if (foregroundOnlyForQuery) {
-                // Keep top salient foreground product patches (up to 72 sharpest patches)
-                // so query background walls/floors never pollute product shape matching.
-                val keepCount = if (isManuallyCropped) 96 else 72
-                val rankedIdx = (0 until 256).sortedByDescending { fgScores[it] }
+                val keepCount = if (isManuallyCropped) min(patchCount, 96) else min(patchCount, 76)
+                val rankedIdx = (0 until patchCount).sortedByDescending { fgScores[it] }
                 val peak = max(1e-6f, fgScores[rankedIdx[0]])
                 val selected = rankedIdx
                     .take(keepCount)
-                    .filter { fgScores[it] >= peak * 0.28f }
-                    .ifEmpty { rankedIdx.take(48) }
+                    .filter { fgScores[it] >= peak * 0.26f }
+                    .ifEmpty { rankedIdx.take(min(patchCount, 48)) }
 
                 val outPatches = Array(selected.size) { k -> allPatchNorms[selected[k]] }
-                val outRows = IntArray(selected.size) { k -> selected[k] / DINO_GRID }
-                val outCols = IntArray(selected.size) { k -> selected[k] % DINO_GRID }
+                val outRows = IntArray(selected.size) { k -> selected[k] / gridSize }
+                val outCols = IntArray(selected.size) { k -> selected[k] % gridSize }
                 val outW = FloatArray(selected.size) { k -> fgScores[selected[k]] }
                 val wSum = outW.sum()
                 if (wSum > 1e-9f) {
@@ -247,44 +343,46 @@ object EmbeddingMath {
                 PatchSet(
                     patches = outPatches,
                     weights = outW,
-                    gridSize = DINO_GRID,
+                    gridSize = gridSize,
                     rows = outRows,
                     cols = outCols
                 )
             } else {
-                // Candidate photo keeps ALL 256 (16x16) patches so even a small product tucked
-                // in a corner of a cluttered showroom photo can be cleanly detected!
                 val wSum = fgScores.sum()
-                val normW = FloatArray(256) { i -> if (wSum > 1e-9f) fgScores[i] / wSum else 1f / 256f }
+                val normW = FloatArray(patchCount) { i -> if (wSum > 1e-9f) fgScores[i] / wSum else 1f / patchCount }
                 PatchSet(
                     patches = allPatchNorms,
                     weights = normW,
-                    gridSize = DINO_GRID
+                    gridSize = gridSize
                 )
             }
         } else {
             null
         }
 
-        return globalNorm to localSet
+        return DinoExtracted(
+            global768 = globalNorm,
+            patchSummary384 = patchSummary,
+            patchSubRegions384 = subRegions,
+            localPatches = localSet
+        )
     }
 
     /**
-     * Border-Contrast Foreground Object Salience over DINOv2's 16x16 patch grid.
-     * Computes top/bottom/left/right border prototypes representing walls, floors, ceilings,
-     * and chat frames; patches visually distinct from border background AND aligned with CLS
-     * receive highest foreground scores.
+     * Border-Contrast Foreground Object Salience over any G x G DINOv3 patch grid.
      */
-    fun computeForegroundScores16x16(
+    fun computeForegroundScoresGrid(
         patches: Array<FloatArray>,
         clsAligns: FloatArray,
+        gridSize: Int,
         dim: Int = DINO_DIM,
         useBorderContrast: Boolean = true
     ): FloatArray {
-        val scores = FloatArray(256)
+        val count = gridSize * gridSize
+        val scores = FloatArray(count)
         if (!useBorderContrast) {
-            for (i in 0 until 256) {
-                scores[i] = max(0.05f, clsAligns[i]) * CENTER_PRIOR_16X16[i]
+            for (i in 0 until count) {
+                scores[i] = max(0.05f, clsAligns[i]) * centerPrior(gridSize, i)
             }
             return scores
         }
@@ -293,11 +391,12 @@ object EmbeddingMath {
         val botProto = FloatArray(dim)
         val leftProto = FloatArray(dim)
         val rightProto = FloatArray(dim)
-        for (k in 0 until 16) {
+        val last = gridSize - 1
+        for (k in 0 until gridSize) {
             val t = patches[k]
-            val b = patches[15 * 16 + k]
-            val l = patches[k * 16]
-            val r = patches[k * 16 + 15]
+            val b = patches[last * gridSize + k]
+            val l = patches[k * gridSize]
+            val r = patches[k * gridSize + last]
             for (d in 0 until dim) {
                 topProto[d] += t[d]
                 botProto[d] += b[d]
@@ -310,7 +409,7 @@ object EmbeddingMath {
         val leftN = l2Normalize(leftProto)
         val rightN = l2Normalize(rightProto)
 
-        for (i in 0 until 256) {
+        for (i in 0 until count) {
             val p = patches[i]
             val maxBgSim = max(
                 max(dotProduct(p, topN), dotProduct(p, botN)),
@@ -318,73 +417,64 @@ object EmbeddingMath {
             ).coerceIn(0f, 1f)
             val bgNovelty = (1f - maxBgSim).coerceIn(0.05f, 1f)
             val clsTerm = max(0.08f, clsAligns[i])
-            scores[i] = clsTerm * (0.30f + 0.70f * bgNovelty) * CENTER_PRIOR_16X16[i]
+            scores[i] = clsTerm * (0.30f + 0.70f * bgNovelty) * centerPrior(gridSize, i)
         }
         return scores
     }
 
     /**
-     * Automatically estimates a tight foreground product bounding box from DINOv2's 16x16
-     * foreground salience map. Returns null if the object already fills the frame or contrast
-     * is ambiguous, avoiding risky bad crops.
+     * Automatically detects a tight foreground product bounding box from DINOv3's G x G
+     * foreground salience map.
      */
-    fun detectForegroundSubjectBox(flatTokens: FloatArray, dim: Int = DINO_DIM): NormalizedCropRect? {
-        if (flatTokens.size < DINO_TOKENS * dim) return null
+    fun detectForegroundSubjectBox(
+        flatTokens: FloatArray,
+        gridSize: Int,
+        dim: Int = DINO_DIM,
+        patchOffset: Int = DINO_PATCH_OFFSET
+    ): NormalizedCropRect? {
+        val count = gridSize * gridSize
+        if (flatTokens.size < (patchOffset + count) * dim) return null
         val cls = l2NormalizeSlice(flatTokens, 0, dim)
-        val patches = Array(256) { p -> l2NormalizeSlice(flatTokens, (p + 1) * dim, dim) }
-        val clsAligns = FloatArray(256) { p -> max(0.05f, dotProduct(patches[p], cls)) }
-        val fg = computeForegroundScores16x16(patches, clsAligns, dim, useBorderContrast = true)
+        val patches = Array(count) { p -> l2NormalizeSlice(flatTokens, (patchOffset + p) * dim, dim) }
+        val clsAligns = FloatArray(count) { p -> max(0.05f, dotProduct(patches[p], cls)) }
+        val fg = computeForegroundScoresGrid(patches, clsAligns, gridSize, dim, useBorderContrast = true)
 
         val sorted = fg.sortedArray()
-        val median = sorted[128]
-        val p90 = sorted[230]
-        if (p90 - median < 0.09f) return null
+        val median = sorted[count / 2]
+        val p90 = sorted[(count * 9) / 10]
+        if (p90 - median < 0.085f) return null
 
-        val threshold = median + (p90 - median) * 0.48f
-        var minR = 16
+        val threshold = median + (p90 - median) * 0.46f
+        var minR = gridSize
         var maxR = -1
-        var minC = 16
+        var minC = gridSize
         var maxC = -1
-        var count = 0
-        for (i in 0 until 256) {
+        var fgCount = 0
+        for (i in 0 until count) {
             if (fg[i] >= threshold) {
-                val r = i / 16
-                val c = i % 16
+                val r = i / gridSize
+                val c = i % gridSize
                 if (r < minR) minR = r
                 if (r > maxR) maxR = r
                 if (c < minC) minC = c
                 if (c > maxC) maxC = c
-                count++
+                fgCount++
             }
         }
-        if (count < 12 || maxR <= minR || maxC <= minC) return null
+        if (fgCount < max(8, count / 22) || maxR <= minR || maxC <= minC) return null
 
-        // Add generous 1-cell margin so product edges (armrests/legs) are never clipped
-        val left = ((minC - 1).coerceAtLeast(0)) / 16f
-        val top = ((minR - 1).coerceAtLeast(0)) / 16f
-        val right = ((maxC + 2).coerceAtMost(16)) / 16f
-        val bottom = ((maxR + 2).coerceAtMost(16)) / 16f
+        val left = ((minC - 1).coerceAtLeast(0)) / gridSize.toFloat()
+        val top = ((minR - 1).coerceAtLeast(0)) / gridSize.toFloat()
+        val right = ((maxC + 2).coerceAtMost(gridSize)) / gridSize.toFloat()
+        val bottom = ((maxR + 2).coerceAtMost(gridSize)) / gridSize.toFloat()
         val area = (right - left) * (bottom - top)
-        // Only auto-zoom if subject is meaningfully smaller than full frame (14%..76% area)
         if (area < 0.14f || area > 0.76f) return null
         return NormalizedCropRect(left, top, right, bottom).normalized()
     }
 
     /**
-     * Cluttered-Scene Object Presence + 2D Spatial Geometric Coherence Verification.
-     *
-     * Answers the key question for messy phone showroom photos:
-     * "Does this candidate image actually contain our target product's shape & parts?"
-     *
-     * 1) **Asymmetric Foreground Presence (Query Product -> Candidate)**:
-     *    For each foreground product patch `i` in Query, finds its best matching patch `j*(i)`
-     *    anywhere in Candidate's full 16x16 grid. Extra clutter in the candidate photo (walls,
-     *    floor, other furniture) incurs ZERO penalty!
-     * 2) **2D Spatial Geometry Verification**:
-     *    For pairs of spatially adjacent query product patches `(i, i')`, verifies whether their
-     *    matched locations `(j*(i), j*(i'))` in the candidate remain spatially adjacent/coherent
-     *    (e.g., armrest next to seat cushion, backrest above cushion). Random coincidental texture
-     *    matches scatter across the image and score low; a real matching product clusters cleanly!
+     * Cluttered-Scene Sub-Object Presence + 2D Spatial Geometric Coherence Verification +
+     * Candidate Product Bounding-Box Localization (for Stage-3 Locate-and-Zoom Verify).
      */
     fun computeObjectPresenceMatch(
         query: PatchSet,
@@ -392,7 +482,7 @@ object EmbeddingMath {
     ): LocalMatchResult {
         val qSize = query.patches.size
         val cSize = candidate.patches.size
-        if (qSize == 0 || cSize == 0) return LocalMatchResult(0f, 0f, 0f)
+        if (qSize == 0 || cSize == 0) return LocalMatchResult(0f, 0f, 0f, null)
 
         val qBestSim = FloatArray(qSize)
         val qBestCandIdx = IntArray(qSize)
@@ -414,9 +504,7 @@ object EmbeddingMath {
             qBestCandIdx[i] = bestJ
         }
 
-        // 1) Asymmetric Foreground Presence Score:
-        // Use top-75% strongest foreground matches (weighted) so partial occlusion or close-up
-        // cropping of the same sofa does not heavily penalize strong visible parts.
+        // 1) Asymmetric Foreground Presence Score (no penalty for extra room clutter)
         val order = (0 until qSize).sortedByDescending { qBestSim[it] }
         val topCount = max(1, (qSize * 0.78f).toInt())
         var fwdSum = 0f
@@ -429,7 +517,6 @@ object EmbeddingMath {
         }
         val fwdPresence = if (fwdW > 1e-9f) fwdSum / fwdW else 0f
 
-        // Gentle support from top candidate patches matched by the query (no clutter penalty)
         val topCandOrder = (0 until cSize).sortedByDescending { cBestSim[it] }
         val supportCount = min(cSize, max(8, qSize / 2))
         var supportSum = 0f
@@ -439,8 +526,7 @@ object EmbeddingMath {
         val candSupport = supportSum / supportCount
         val presenceScore = (0.85f * fwdPresence + 0.15f * candSupport).coerceIn(0f, 1f)
 
-        // 2) 2D Spatial Geometric Coherence Score:
-        // Map query grid coordinates -> index for O(1) neighbor lookup.
+        // 2) 2D Spatial Geometric Coherence + Inlier Support Tracking for Box Localization
         val g = query.gridSize
         val gridToQIdx = IntArray(g * g) { -1 }
         for (i in 0 until qSize) {
@@ -451,10 +537,12 @@ object EmbeddingMath {
             }
         }
 
-        val scaleFactor = candidate.gridSize.toFloat() / max(1, g).toFloat()
+        val cg = candidate.gridSize
+        val scaleFactor = cg.toFloat() / max(1, g).toFloat()
         val maxCoherentDist = 3.2f * scaleFactor
         var pairQualitySum = 0f
         var pairWeightSum = 0f
+        val inlierVote = FloatArray(qSize)
 
         for (i in 0 until qSize) {
             val r = query.rows[i]
@@ -464,7 +552,6 @@ object EmbeddingMath {
             val crI = candidate.rows[candI]
             val ccI = candidate.cols[candI]
 
-            // Check right (r, c+1), bottom (r+1, c), and diagonal (r+1, c+1) neighbors
             val neighbors = intArrayOf(
                 if (c + 1 < g) gridToQIdx[r * g + (c + 1)] else -1,
                 if (r + 1 < g) gridToQIdx[(r + 1) * g + c] else -1,
@@ -479,9 +566,11 @@ object EmbeddingMath {
                 val dc = abs(ccI - candidate.cols[candNb]).toFloat()
                 val dist = sqrt(dr * dr + dc * dc)
 
-                // Reward spatially consistent matches; decay sharply when patches scatter randomly
                 val spatialConsistency = if (dist <= maxCoherentDist) {
-                    1f - (dist / (maxCoherentDist * 1.45f))
+                    val cScore = 1f - (dist / (maxCoherentDist * 1.45f))
+                    inlierVote[i] += pairBase * cScore
+                    inlierVote[nb] += pairBase * cScore
+                    cScore
                 } else {
                     0.08f
                 }
@@ -497,28 +586,117 @@ object EmbeddingMath {
             presenceScore
         }
 
+        // 3) Localize the matched product bounding box inside the candidate photo using
+        //    weighted coherent inliers (so Stage-3 can zoom straight onto the product!).
+        val localizedBox = estimateMatchedCandidateBox(
+            qBestSim = qBestSim,
+            qBestCandIdx = qBestCandIdx,
+            inlierVote = inlierVote,
+            candidate = candidate
+        )
+
         val combined = (0.68f * presenceScore + 0.32f * geometryScore).coerceIn(0f, 1f)
         return LocalMatchResult(
             combinedScore = combined,
             presenceScore = presenceScore,
-            geometryScore = geometryScore
+            geometryScore = geometryScore,
+            localizedCandidateBox = localizedBox
         )
     }
 
-    /**
-     * Backward-compatible convenience wrapper.
-     */
-    fun computeLocalPatchSimilarity(
-        query: PatchSet,
-        candidate: PatchSet,
-        asymmetricForCrop: Boolean = false
-    ): Float = computeObjectPresenceMatch(query, candidate).combinedScore
+    private fun estimateMatchedCandidateBox(
+        qBestSim: FloatArray,
+        qBestCandIdx: IntArray,
+        inlierVote: FloatArray,
+        candidate: PatchSet
+    ): NormalizedCropRect? {
+        val cg = candidate.gridSize
+        if (cg < 4 || qBestSim.size < 4) return null
+
+        val ranked = (qBestSim.indices)
+            .map { i -> i to (qBestSim[i] * (0.4f + inlierVote[i])) }
+            .sortedByDescending { it.second }
+        val takeN = max(4, (qBestSim.size * 0.45f).toInt()).coerceAtMost(ranked.size)
+        val top = ranked.take(takeN).filter { qBestSim[it.first] >= 0.35f }
+        if (top.size < 4) return null
+
+        // Weighted centroid + robust dispersion box (clips stray outlier corners)
+        var wSum = 0f
+        var meanR = 0f
+        var meanC = 0f
+        for ((i, score) in top) {
+            val ci = qBestCandIdx[i]
+            val w = max(0.05f, score)
+            meanR += candidate.rows[ci] * w
+            meanC += candidate.cols[ci] * w
+            wSum += w
+        }
+        if (wSum <= 1e-6f) return null
+        meanR /= wSum
+        meanC /= wSum
+
+        val dists = top.map { (i, _) ->
+            val ci = qBestCandIdx[i]
+            val dr = candidate.rows[ci] - meanR
+            val dc = candidate.cols[ci] - meanC
+            i to sqrt(dr * dr + dc * dc)
+        }.sortedBy { it.second }
+        val keepInliers = dists.take(max(4, (dists.size * 0.85f).toInt()))
+
+        var minR = cg
+        var maxR = -1
+        var minC = cg
+        var maxC = -1
+        for ((i, _) in keepInliers) {
+            val ci = qBestCandIdx[i]
+            val r = candidate.rows[ci]
+            val c = candidate.cols[ci]
+            if (r < minR) minR = r
+            if (r > maxR) maxR = r
+            if (c < minC) minC = c
+            if (c > maxC) maxC = c
+        }
+        if (maxR <= minR || maxC <= minC) return null
+
+        // Add generous 1.5-cell padding around localized product so armrests/legs stay intact
+        val left = ((minC - 1.5f).coerceAtLeast(0f)) / cg.toFloat()
+        val topEdge = ((minR - 1.5f).coerceAtLeast(0f)) / cg.toFloat()
+        val right = ((maxC + 2.5f).coerceAtMost(cg.toFloat())) / cg.toFloat()
+        val bottom = ((maxR + 2.5f).coerceAtMost(cg.toFloat())) / cg.toFloat()
+        val rect = NormalizedCropRect(left, topEdge, right, bottom).normalized()
+        return if (rect.area() in 0.08f..0.76f) rect else null
+    }
 
     /**
-     * Stage-2 score fusion with Appearance/Shape as the #1 primary benchmark.
-     * In SHAPE ("外形优先", default), 95% of the score is DINOv2 global + local object presence
-     * + 2D geometric coherence, with local object presence leading at 59% so cluttered showroom
-     * photos containing the target product rank ahead of wrong-shape studio photos.
+     * α-Query Expansion (α-QE): fuses the primary query vector with the top Stage-2 verified
+     * matches weighted by `score^alpha` (alpha = 3.0) to bridge extreme viewpoint shifts
+     * (e.g. front -> 45° -> 90° side angle) and pull missed photos into the candidate pool.
+     */
+    fun buildAlphaQueryExpansion(
+        primaryQuery: FloatArray,
+        verifiedMatches: List<SearchMatch>,
+        maxNeighbors: Int = 3,
+        minScore: Float = 0.62f,
+        alpha: Double = 3.0
+    ): FloatArray? {
+        val good = verifiedMatches
+            .filter { it.score >= minScore && it.photo.embedding.size == primaryQuery.size }
+            .take(maxNeighbors)
+        if (good.isEmpty()) return null
+
+        val out = FloatArray(primaryQuery.size)
+        val qNorm = l2Normalize(primaryQuery)
+        for (d in out.indices) out[d] = qNorm[d] * 1.15f
+        for (m in good) {
+            val w = m.score.toDouble().coerceIn(0.0, 1.0).pow(alpha).toFloat()
+            val v = l2Normalize(m.photo.embedding)
+            for (d in out.indices) out[d] += v[d] * w
+        }
+        return l2Normalize(out)
+    }
+
+    /**
+     * Stage-2 / Stage-3 score fusion with Appearance/Shape as the #1 primary benchmark.
      */
     fun fuseRerankedScore(
         semanticScore: Float,
@@ -528,20 +706,18 @@ object EmbeddingMath {
         mode: SearchMode
     ): Float {
         if (!hasColor) {
-            val wSem = if (mode == SearchMode.SHAPE) 0.38f else 0.46f
+            val wSem = if (mode == SearchMode.SHAPE) 0.36f else 0.44f
             return (semanticScore * wSem + localPatchScore * (1f - wSem)).coerceIn(0f, 1f)
         }
         return when (mode) {
-            SearchMode.SHAPE -> (0.36f * semanticScore + 0.59f * localPatchScore + 0.05f * colorScore)
-            SearchMode.BALANCED -> (0.38f * semanticScore + 0.47f * localPatchScore + 0.15f * colorScore)
+            SearchMode.SHAPE -> (0.34f * semanticScore + 0.61f * localPatchScore + 0.05f * colorScore)
+            SearchMode.BALANCED -> (0.36f * semanticScore + 0.49f * localPatchScore + 0.15f * colorScore)
             SearchMode.COLOR -> (0.28f * semanticScore + 0.34f * localPatchScore + 0.38f * colorScore)
         }.coerceIn(0f, 1f)
     }
 
     /**
-     * Pure-Kotlin center-weighted 48-bin HSV histogram (24 Hue + 12 Sat + 12 Val)
-     * from ARGB_8888 pixels. Center 60% of the frame gets 2.5x weight so background
-     * walls/borders interfere less with product color matching.
+     * Pure-Kotlin center-weighted 48-bin HSV histogram (24 Hue + 12 Sat + 12 Val).
      */
     fun computeHsvHistogram(argbPixels: IntArray, width: Int, height: Int): FloatArray {
         if (argbPixels.isEmpty() || width <= 0 || height <= 0) return FloatArray(COLOR_HIST_SIZE)
@@ -601,9 +777,7 @@ object EmbeddingMath {
 
     fun toByteArray(vec: FloatArray): ByteArray {
         val buf = ByteBuffer.allocate(vec.size * 4).order(ByteOrder.LITTLE_ENDIAN)
-        for (v in vec) {
-            buf.putFloat(v)
-        }
+        for (v in vec) buf.putFloat(v)
         return buf.array()
     }
 
@@ -615,45 +789,133 @@ object EmbeddingMath {
     }
 
     /**
-     * Multi-view Stage-1 ranking supporting Flip-TTA and Auto-Subject-Zoom vectors.
-     * Takes the max semantic match across all valid query views so products appearing
-     * mirrored or zoomed in cluttered photos are cleanly recalled into Stage-2.
+     * Compact INT8 serialization for multi-region sub-image descriptors.
+     * Format: [count768: byte, count384: byte, (scale: float, int8[768])..., (scale: float, int8[384])...]
+     * Cuts SQLite & RAM footprint by 4x with < 0.001 cosine quantization error.
+     */
+    fun packRegions(regions: PhotoRegions): ByteArray {
+        val r768 = regions.regions768.filter { it.size == DINO_GLOBAL_DIM }.take(4)
+        val r384 = regions.patchSubs384.filter { it.size == DINO_DIM }.take(6)
+        if (r768.isEmpty() && r384.isEmpty()) return ByteArray(0)
+        val totalBytes = 2 + r768.size * (4 + DINO_GLOBAL_DIM) + r384.size * (4 + DINO_DIM)
+        val buf = ByteBuffer.allocate(totalBytes).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(r768.size.toByte())
+        buf.put(r384.size.toByte())
+        fun writeQuantized(vec: FloatArray) {
+            var maxAbs = 0f
+            for (v in vec) {
+                val a = abs(v)
+                if (a > maxAbs) maxAbs = a
+            }
+            val scale = if (maxAbs > 1e-8f) maxAbs / 127f else 1f
+            buf.putFloat(scale)
+            val inv = 1f / scale
+            for (v in vec) {
+                buf.put((v * inv).roundToInt().coerceIn(-127, 127).toByte())
+            }
+        }
+        r768.forEach(::writeQuantized)
+        r384.forEach(::writeQuantized)
+        return buf.array()
+    }
+
+    fun unpackRegions(bytes: ByteArray?): PhotoRegions {
+        if (bytes == null || bytes.size < 2) return PhotoRegions()
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val n768 = buf.get().toInt() and 0xFF
+        val n384 = buf.get().toInt() and 0xFF
+        val expected = 2 + n768 * (4 + DINO_GLOBAL_DIM) + n384 * (4 + DINO_DIM)
+        if (bytes.size < expected) return PhotoRegions()
+        fun readQuantized(dim: Int): FloatArray {
+            val scale = buf.float
+            val out = FloatArray(dim)
+            for (i in 0 until dim) out[i] = buf.get().toFloat() * scale
+            return l2Normalize(out)
+        }
+        val list768 = List(n768) { readQuantized(DINO_GLOBAL_DIM) }
+        val list384 = List(n384) { readQuantized(DINO_DIM) }
+        return PhotoRegions(regions768 = list768, patchSubs384 = list384)
+    }
+
+    /**
+     * Multi-Region, Multi-View, Mean-Centered Stage-1 ranking:
+     * - Applies soft Gallery Mean Centering (`mu`) to cancel shared indoor/showroom background bias;
+     * - Scores all query views (original, horizontal flip, auto-subject zoom, multi-angle queries, α-QE)
+     *   against each candidate's full-frame embedding, real cropped 768-d sub-regions, AND
+     *   4 Gram-anchored 384-d spatial sub-regions so multi-furniture showroom photos never miss recall!
      */
     fun rankTopK(
         query: FloatArray,
         candidates: List<IndexedPhoto>,
-        topK: Int = 40,
-        minScore: Float = 0.25f,
+        topK: Int = 48,
+        minScore: Float = 0.22f,
         queryColor: FloatArray = FloatArray(0),
         queryFlipped: FloatArray? = null,
         extraQueryVectors: List<FloatArray> = emptyList(),
+        queryPatchSummary384: FloatArray = FloatArray(0),
+        galleryMean: FloatArray? = null,
         mode: SearchMode = SearchMode.SHAPE,
-        excludeMediaId: Long? = null
+        excludeMediaIds: Set<Long> = emptySet()
     ): List<SearchMatch> {
         if (query.isEmpty() || candidates.isEmpty() || topK <= 0) return emptyList()
-        val queryViews = ArrayList<FloatArray>(2 + extraQueryVectors.size)
-        queryViews.add(l2Normalize(query))
+        val useMean = galleryMean != null && galleryMean.size == query.size
+
+        val rawViews = ArrayList<FloatArray>(2 + extraQueryVectors.size)
+        rawViews.add(l2Normalize(query))
         if (queryFlipped != null && queryFlipped.size == query.size) {
-            queryViews.add(l2Normalize(queryFlipped))
+            rawViews.add(l2Normalize(queryFlipped))
         }
         for (extra in extraQueryVectors) {
-            if (extra.size == query.size) {
-                queryViews.add(l2Normalize(extra))
-            }
+            if (extra.size == query.size) rawViews.add(l2Normalize(extra))
+        }
+        val centeredViews = if (useMean) {
+            rawViews.map { applySoftMeanCentering(it, galleryMean) }
+        } else {
+            rawViews
         }
 
+        val qPatchNorm = if (queryPatchSummary384.size == DINO_DIM) l2Normalize(queryPatchSummary384) else FloatArray(0)
         val qColorNorm = if (queryColor.isNotEmpty()) l2Normalize(queryColor) else FloatArray(0)
         val matches = ArrayList<SearchMatch>(candidates.size)
 
         for (item in candidates) {
-            if (excludeMediaId != null && item.mediaId == excludeMediaId) continue
+            if (item.mediaId in excludeMediaIds) continue
             if (item.embedding.size != query.size) continue
-            var bestSem = 0f
-            for (qv in queryViews) {
-                val s = cosineSimilarity(qv, item.embedding)
-                if (s > bestSem) bestSem = s
+
+            // 1) Global full-frame match (raw + mean-centered hybrid for high discrimination + intuitive scores)
+            val candCentered = if (useMean) applySoftMeanCentering(item.embedding, galleryMean) else item.embedding
+            var bestGlobal = 0f
+            for (i in rawViews.indices) {
+                val rawSim = dotProduct(rawViews[i], item.embedding).coerceIn(0f, 1f)
+                val cenSim = if (useMean) dotProduct(centeredViews[i], candCentered).coerceIn(0f, 1f) else rawSim
+                val blended = if (useMean) 0.55f * cenSim + 0.45f * rawSim else rawSim
+                if (blended > bestGlobal) bestGlobal = blended
             }
-            val sem = bestSem.coerceIn(0f, 1f)
+
+            // 2) Real cropped 768-d sub-regions (e.g. Left/Right showroom halves or auto-subject crop)
+            var bestSub768 = 0f
+            for (reg in item.regions.regions768) {
+                if (reg.size != query.size) continue
+                val regCentered = if (useMean) applySoftMeanCentering(reg, galleryMean) else reg
+                for (i in rawViews.indices) {
+                    val rawSim = dotProduct(rawViews[i], reg).coerceIn(0f, 1f)
+                    val cenSim = if (useMean) dotProduct(centeredViews[i], regCentered).coerceIn(0f, 1f) else rawSim
+                    val blended = if (useMean) 0.55f * cenSim + 0.45f * rawSim else rawSim
+                    if (blended > bestSub768) bestSub768 = blended
+                }
+            }
+
+            // 3) Free 4-band spatial patch sub-regions (384-d Left/Right/Top/Bottom)
+            var bestPatchSub = 0f
+            if (qPatchNorm.isNotEmpty()) {
+                for (sub in item.regions.patchSubs384) {
+                    if (sub.size != DINO_DIM) continue
+                    val s = dotProduct(qPatchNorm, sub).coerceIn(0f, 1f)
+                    if (s > bestPatchSub) bestPatchSub = s
+                }
+            }
+
+            val sem = max(max(bestGlobal, bestSub768), bestPatchSub * 0.94f).coerceIn(0f, 1f)
             val hasColor = qColorNorm.isNotEmpty() && item.colorHist.size == qColorNorm.size
             val col = if (hasColor) cosineSimilarity(qColorNorm, item.colorHist).coerceIn(0f, 1f) else 0f
             val finalScore = if (hasColor) {
@@ -677,8 +939,7 @@ object EmbeddingMath {
     }
 
     /**
-     * Compares two semantic version strings (e.g. "v1.4.0" vs "1.3.0").
-     * Returns > 0 if remote > current, 0 if equal, < 0 if remote < current.
+     * Compares two semantic version strings (e.g. "v2.0.0" vs "1.4.0").
      */
     fun compareSemVer(remote: String, current: String): Int {
         fun parse(s: String): List<Int> = s.trim()

@@ -571,6 +571,7 @@ fun MatchPreviewDialog(
     val colPct = (match.colorScore * 100f).roundToInt().coerceIn(0, 100)
     val locPct = if (match.localScore >= 0f) (match.localScore * 100f).roundToInt().coerceIn(0, 100) else -1
     val geoPct = if (match.geometryScore >= 0f) (match.geometryScore * 100f).roundToInt().coerceIn(0, 100) else -1
+    val zoomPct = if (match.zoomVerifyScore >= 0f) (match.zoomVerifyScore * 100f).roundToInt().coerceIn(0, 100) else -1
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -599,6 +600,7 @@ fun MatchPreviewDialog(
                         )
                         Spacer(Modifier.height(2.dp))
                         val detailLine = when {
+                            zoomPct >= 0 && locPct >= 0 -> "外形 $locPct% · 贴脸 $zoomPct% · 结构 ${max(0, geoPct)}%"
                             locPct >= 0 && geoPct >= 0 -> "外形 $locPct% · 结构 $geoPct% · 色彩 $colPct%"
                             locPct >= 0 -> "外形 $locPct% · 全局 $semPct% · 色彩 $colPct%"
                             else -> "外形 $semPct% · 色彩 $colPct%"

@@ -204,15 +204,17 @@ private fun PhotoMatchScreen(
     var indexProgress by remember { mutableStateOf<IndexProgress?>(null) }
 
     var queryUri by remember { mutableStateOf<Uri?>(null) }
+    var extraAngleUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var queryCrop by remember { mutableStateOf(NormalizedCropRect()) }
     var queryFeatures by remember { mutableStateOf<PhotoFeatures?>(null) }
     var queryExcludeId by remember { mutableStateOf<Long?>(null) }
     var showCropDialog by remember { mutableStateOf(false) }
 
     var searchMode by remember { mutableStateOf(SearchMode.SHAPE) }
-    var minScoreThreshold by remember { mutableFloatStateOf(0.28f) }
+    var minScoreThreshold by remember { mutableFloatStateOf(0.24f) }
     var isSearching by remember { mutableStateOf(false) }
     var isReranking by remember { mutableStateOf(false) }
+    var searchStageLabel by remember { mutableStateOf("") }
     var searchMs by remember { mutableLongStateOf(0L) }
     var results by remember { mutableStateOf<List<SearchMatch>>(emptyList()) }
     var activeSearchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -255,6 +257,87 @@ private fun PhotoMatchScreen(
         }
     }
 
+    suspend fun runProgressiveRefinement(
+        features: PhotoFeatures,
+        stage1Matches: List<SearchMatch>,
+        allCandidates: List<IndexedPhoto>,
+        galleryMean: FloatArray?,
+        mode: SearchMode,
+        minScore: Float,
+        excludeIds: Set<Long>,
+        t0: Long
+    ) {
+        if (features.localPatches == null || stage1Matches.size <= 1) return
+
+        // Stage 2: High-res 256x256 (16x16) Sub-Object Presence + 2D Geometry Verification
+        isReranking = true
+        searchStageLabel = "检出同款外形中…"
+        val stage2 = engine.rerankCandidates(
+            queryFeatures = features,
+            candidates = stage1Matches,
+            mode = mode,
+            rerankLimit = ImageEmbeddingEngine.STAGE2_RERANK_LIMIT
+        )
+        results = stage2
+        searchMs = System.currentTimeMillis() - t0
+
+        // Stage 2.5: α-QE Multi-Angle Relay Recall (bridges extreme angles & missed showroom shots)
+        var merged = stage2
+        val primaryVec = features.autoSubjectSemantic ?: features.semantic
+        val qeVec = EmbeddingMath.buildAlphaQueryExpansion(primaryVec, stage2)
+        if (qeVec != null && allCandidates.size > ImageEmbeddingEngine.STAGE2_RERANK_LIMIT) {
+            searchStageLabel = "多角度接力补召回…"
+            val alreadyEvaluated = stage2.take(ImageEmbeddingEngine.STAGE2_RERANK_LIMIT)
+                .map { it.photo.mediaId }
+                .toSet()
+            val qeNew = withContext(Dispatchers.IO) {
+                EmbeddingMath.rankTopK(
+                    query = qeVec,
+                    candidates = allCandidates,
+                    topK = ImageEmbeddingEngine.STAGE2_QE_LIMIT,
+                    minScore = minScore,
+                    queryColor = features.colorHist,
+                    galleryMean = galleryMean,
+                    mode = mode,
+                    excludeMediaIds = excludeIds + alreadyEvaluated
+                )
+            }
+            if (qeNew.isNotEmpty()) {
+                val qeVerified = engine.rerankCandidates(
+                    queryFeatures = features,
+                    candidates = qeNew,
+                    mode = mode,
+                    rerankLimit = qeNew.size,
+                    markAsQueryExpansion = true
+                )
+                val byId = LinkedHashMap<Long, SearchMatch>()
+                for (m in stage2) byId[m.photo.mediaId] = m
+                for (m in qeVerified) {
+                    val prev = byId[m.photo.mediaId]
+                    if (prev == null || m.score > prev.score) {
+                        byId[m.photo.mediaId] = m
+                    }
+                }
+                merged = byId.values.sortedByDescending { it.score }.take(48)
+                results = merged
+                searchMs = System.currentTimeMillis() - t0
+            }
+        }
+
+        // Stage 3: Locate-and-Zoom Close-Up Verification on Top-8 small/cluttered candidate products
+        searchStageLabel = "放大局部贴脸终审…"
+        val stage3 = engine.zoomVerifyTopMatches(
+            queryFeatures = features,
+            matches = merged,
+            mode = mode,
+            verifyLimit = ImageEmbeddingEngine.STAGE3_ZOOM_LIMIT
+        )
+        results = stage3
+        searchMs = System.currentTimeMillis() - t0
+        searchStageLabel = ""
+        isReranking = false
+    }
+
     fun rerankCachedFeatures(
         features: PhotoFeatures,
         filterBuckets: Set<String> = selectedFilterBuckets,
@@ -265,24 +348,34 @@ private fun PhotoMatchScreen(
         activeSearchJob?.cancel()
         activeSearchJob = scope.launch {
             isReranking = false
+            searchStageLabel = ""
             val t0 = System.currentTimeMillis()
-            val extraViews = listOfNotNull(features.autoSubjectSemantic, features.autoSubjectFlippedSemantic)
-            val (matches, err) = withContext(Dispatchers.IO) {
-                val candidates = db.loadAll(filterBuckets.ifEmpty { null })
-                if (candidates.isEmpty()) {
-                    emptyList<SearchMatch>() to "当前范围尚无照片索引"
+            val excludeIds = if (excludeId != null) setOf(excludeId) else emptySet()
+            val extraViews = buildList {
+                features.autoSubjectSemantic?.let { add(it) }
+                features.autoSubjectFlippedSemantic?.let { add(it) }
+                addAll(features.extraQueryVectors768)
+            }
+            val (candidates, galleryMean, matches, err) = withContext(Dispatchers.IO) {
+                val cands = db.loadAll(filterBuckets.ifEmpty { null })
+                val mean = db.getGalleryMean()
+                if (cands.isEmpty()) {
+                    Quad(cands, mean, emptyList<SearchMatch>(), "当前范围尚无照片索引")
                 } else {
-                    EmbeddingMath.rankTopK(
+                    val ranked = EmbeddingMath.rankTopK(
                         query = features.semantic,
-                        candidates = candidates,
+                        candidates = cands,
                         topK = 48,
                         minScore = minScore,
                         queryColor = features.colorHist,
                         queryFlipped = features.flippedSemantic,
                         extraQueryVectors = extraViews,
+                        queryPatchSummary384 = features.patchSummary384,
+                        galleryMean = mean,
                         mode = mode,
-                        excludeMediaId = excludeId
-                    ) to null
+                        excludeMediaIds = excludeIds
+                    )
+                    Quad(cands, mean, ranked, null)
                 }
             }
             searchMs = System.currentTimeMillis() - t0
@@ -290,61 +383,65 @@ private fun PhotoMatchScreen(
             multiSelectedIds = emptySet()
             err?.let { showToast(it) }
 
-            // Stage-2: Full 16x16 Object Presence + 2D Geometric Coherence Re-ranking over Top-32
-            if (features.localPatches != null && matches.size > 1) {
-                isReranking = true
-                val refined = engine.rerankTopMatches(
-                    queryFeatures = features,
-                    initialMatches = matches,
-                    mode = mode
-                )
-                results = refined
-                searchMs = System.currentTimeMillis() - t0
-                isReranking = false
-            }
+            runProgressiveRefinement(
+                features = features,
+                stage1Matches = matches,
+                allCandidates = candidates,
+                galleryMean = galleryMean,
+                mode = mode,
+                minScore = minScore,
+                excludeIds = excludeIds,
+                t0 = t0
+            )
         }
     }
 
     fun runSearch(
         uri: Uri,
         crop: NormalizedCropRect = NormalizedCropRect(),
-        excludeId: Long? = null
+        excludeId: Long? = null,
+        extraAngles: List<Uri> = emptyList()
     ) {
         activeSearchJob?.cancel()
         queryUri = uri
+        extraAngleUris = extraAngles
         queryCrop = crop
         queryExcludeId = excludeId
         isSearching = true
         isReranking = false
+        searchStageLabel = ""
         multiSelectedIds = emptySet()
         activeSearchJob = scope.launch {
             val t0 = System.currentTimeMillis()
-            val (feats, matches, err) = withContext(Dispatchers.IO) {
-                val extracted = engine.extractFeaturesFromUri(uri, crop, forQuery = true)
+            val excludeIds = if (excludeId != null) setOf(excludeId) else emptySet()
+            val (feats, candidates, galleryMean, matches, err) = withContext(Dispatchers.IO) {
+                val extracted = engine.extractQueryFeatures(uri, crop, extraAngleUris = extraAngles)
+                val cands = db.loadAll(selectedFilterBuckets.ifEmpty { null })
+                val mean = db.getGalleryMean()
                 if (extracted == null) {
-                    Triple(null, emptyList<SearchMatch>(), "无法解析该图片")
+                    Quintuple(null, cands, mean, emptyList<SearchMatch>(), "无法解析该图片")
+                } else if (cands.isEmpty()) {
+                    Quintuple(extracted, cands, mean, emptyList<SearchMatch>(), "请先建立相册索引")
                 } else {
-                    val candidates = db.loadAll(selectedFilterBuckets.ifEmpty { null })
-                    if (candidates.isEmpty()) {
-                        Triple(extracted, emptyList<SearchMatch>(), "请先建立相册索引")
-                    } else {
-                        val extraViews = listOfNotNull(
-                            extracted.autoSubjectSemantic,
-                            extracted.autoSubjectFlippedSemantic
-                        )
-                        val ranked = EmbeddingMath.rankTopK(
-                            query = extracted.semantic,
-                            candidates = candidates,
-                            topK = 48,
-                            minScore = minScoreThreshold,
-                            queryColor = extracted.colorHist,
-                            queryFlipped = extracted.flippedSemantic,
-                            extraQueryVectors = extraViews,
-                            mode = searchMode,
-                            excludeMediaId = excludeId
-                        )
-                        Triple(extracted, ranked, null)
+                    val extraViews = buildList {
+                        extracted.autoSubjectSemantic?.let { add(it) }
+                        extracted.autoSubjectFlippedSemantic?.let { add(it) }
+                        addAll(extracted.extraQueryVectors768)
                     }
+                    val ranked = EmbeddingMath.rankTopK(
+                        query = extracted.semantic,
+                        candidates = cands,
+                        topK = 48,
+                        minScore = minScoreThreshold,
+                        queryColor = extracted.colorHist,
+                        queryFlipped = extracted.flippedSemantic,
+                        extraQueryVectors = extraViews,
+                        queryPatchSummary384 = extracted.patchSummary384,
+                        galleryMean = mean,
+                        mode = searchMode,
+                        excludeMediaIds = excludeIds
+                    )
+                    Quintuple(extracted, cands, mean, ranked, null)
                 }
             }
             searchMs = System.currentTimeMillis() - t0
@@ -353,17 +450,17 @@ private fun PhotoMatchScreen(
             isSearching = false
             err?.let { showToast(it) }
 
-            // Stage-2: Cluttered-Scene Object Presence + 2D Geometric Coherence Re-ranking
-            if (feats != null && feats.localPatches != null && matches.size > 1) {
-                isReranking = true
-                val refined = engine.rerankTopMatches(
-                    queryFeatures = feats,
-                    initialMatches = matches,
-                    mode = searchMode
+            if (feats != null) {
+                runProgressiveRefinement(
+                    features = feats,
+                    stage1Matches = matches,
+                    allCandidates = candidates,
+                    galleryMean = galleryMean,
+                    mode = searchMode,
+                    minScore = minScoreThreshold,
+                    excludeIds = excludeIds,
+                    t0 = t0
                 )
-                results = refined
-                searchMs = System.currentTimeMillis() - t0
-                isReranking = false
             }
         }
     }
@@ -384,7 +481,7 @@ private fun PhotoMatchScreen(
                 recentPhotos = recent
                 indexedCount = finalProg.totalIndexedInDb
                 showToast(
-                    if (finalProg.newlyIndexed > 0) "已新增 ${finalProg.newlyIndexed} 张索引"
+                    if (finalProg.newlyIndexed > 0) "已新增 ${finalProg.newlyIndexed} 张多区域索引"
                     else "相册索引已是最新"
                 )
                 queryFeatures?.let { rerankCachedFeatures(it) }
@@ -433,6 +530,16 @@ private fun PhotoMatchScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> if (uri != null) runSearch(uri) }
 
+    val addAnglePhotoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val primary = queryUri
+        if (uri != null && primary != null) {
+            val nextAngles = (extraAngleUris + uri).distinct().take(2)
+            runSearch(primary, crop = queryCrop, excludeId = queryExcludeId, extraAngles = nextAngles)
+        }
+    }
+
     val takePictureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { ok ->
@@ -464,7 +571,7 @@ private fun PhotoMatchScreen(
             val cnt = withContext(Dispatchers.IO) { db.count() }
             if (cnt == 0) {
                 if (db.upgradedFromLegacyModel) {
-                    showToast("已升级 DINOv2 视觉引擎，请选目录或开始重建高精度索引")
+                    showToast("已升级 DINOv3 多区域引擎，请选择目录重建高精度索引")
                     openFolderPicker()
                 } else if (!folderPrefs.hasConfiguredFolders()) {
                     openFolderPicker()
@@ -611,7 +718,7 @@ private fun PhotoMatchScreen(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         val txt = if (prog != null && prog.total > 0) {
-                            "DINOv2 本地提取特征  ${prog.processed} / ${prog.total}"
+                            "DINOv3 多区域提取特征  ${prog.processed} / ${prog.total}"
                         } else {
                             "正在扫描新增照片…"
                         }
@@ -730,7 +837,7 @@ private fun PhotoMatchScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "外形优先 · 复杂实拍自动锁主体",
+                            text = "DINOv3 多区域索引 · 三阶外形终审",
                             color = MinimalPalette.Muted,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -918,10 +1025,11 @@ private fun PhotoMatchScreen(
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                val angleSuffix = if (extraAngleUris.isNotEmpty()) " · ${1 + extraAngleUris.size}图联合" else ""
                                 val cropTag = when {
-                                    !queryCrop.isFullFrame() -> "已框选主体 · 外形检出"
-                                    queryFeatures?.autoDetectedBox != null -> "已自动锁主体 · 外形检出"
-                                    else -> "主产品外形 · DINOv2"
+                                    !queryCrop.isFullFrame() -> "已框选主体$angleSuffix"
+                                    queryFeatures?.autoDetectedBox != null -> "自动锁主体$angleSuffix"
+                                    else -> "主产品外形$angleSuffix"
                                 }
                                 Text(
                                     text = cropTag,
@@ -932,10 +1040,12 @@ private fun PhotoMatchScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(Modifier.height(2.dp))
+                                val hasZoomVerified = results.any { it.isZoomVerified }
                                 val hasReranked = results.any { it.isReranked }
                                 val sub = when {
-                                    isSearching -> "正在提取外形与主体特征…"
-                                    isReranking -> "找到 ${results.size} 张 · 检出同款外形中…"
+                                    isSearching -> "DINOv3 提取高清外形中…"
+                                    isReranking -> "找到 ${results.size} 张 · ${searchStageLabel.ifBlank { "外形精排中…" }}"
+                                    hasZoomVerified -> "找到 ${results.size} 张 · 三阶终审完成"
                                     hasReranked -> "找到 ${results.size} 张 · 已完成外形检出"
                                     else -> "找到 ${results.size} 张 · ${searchMs}ms"
                                 }
@@ -948,6 +1058,31 @@ private fun PhotoMatchScreen(
                                     color = MinimalPalette.Ivory
                                 )
                             } else {
+                                if (extraAngleUris.size < 2) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                addAnglePhotoLauncher.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                )
+                                            },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MinimalPalette.SurfaceAlt,
+                                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                                    ) {
+                                        Text(
+                                            text = "+加图",
+                                            color = MinimalPalette.Platinum,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(5.dp))
+                                }
                                 Surface(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(10.dp))
@@ -957,22 +1092,24 @@ private fun PhotoMatchScreen(
                                     border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(Icons.Default.Crop, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(14.dp))
-                                        Spacer(Modifier.width(4.dp))
+                                        Spacer(Modifier.width(3.dp))
                                         Text("框选", color = MinimalPalette.Ivory, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                                     }
                                 }
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(2.dp))
                                 IconButton(
-                                    modifier = Modifier.size(34.dp),
+                                    modifier = Modifier.size(32.dp),
                                     onClick = {
                                         activeSearchJob?.cancel()
                                         isSearching = false
                                         isReranking = false
+                                        searchStageLabel = ""
                                         queryUri = null
+                                        extraAngleUris = emptyList()
                                         queryFeatures = null
                                         queryCrop = NormalizedCropRect()
                                         results = emptyList()
@@ -1191,7 +1328,7 @@ private fun PhotoMatchScreen(
             onDismiss = { showCropDialog = false },
             onConfirm = { newCrop ->
                 showCropDialog = false
-                runSearch(queryUri!!, crop = newCrop, excludeId = queryExcludeId)
+                runSearch(queryUri!!, crop = newCrop, excludeId = queryExcludeId, extraAngles = extraAngleUris)
             }
         )
     }
@@ -1422,3 +1559,18 @@ private fun MinimalMatchCard(
         )
     }
 }
+
+private data class Quad<A, B, C, D>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D
+)
+
+private data class Quintuple<A, B, C, D, E>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D,
+    val fifth: E
+)

@@ -134,17 +134,12 @@ class GalleryIndexer(
                 decodedQueue.close()
             }
 
-            // Consumer: feed prepared bitmaps into DINOv2 (single pass) and batch-write to SQLite.
+            // Consumer: feed prepared bitmaps into DINOv3 multi-region extractor and batch-write to SQLite.
             for (item in decodedQueue) {
                 val bmp = item.bitmap
                 if (bmp != null) {
                     try {
-                        val features = engine.extractFeaturesFromBitmap(
-                            bitmap = bmp,
-                            includeFlipTta = false,
-                            includeLocalPatches = false,
-                            forceLetterbox = false
-                        )
+                        val features = engine.extractIndexingFeatures(bmp)
                         if (features != null) {
                             batch.add(
                                 IndexedPhoto(
@@ -155,7 +150,8 @@ class GalleryIndexer(
                                     relativePath = item.entry.relativePath,
                                     dateModified = item.entry.dateModified,
                                     embedding = features.semantic,
-                                    colorHist = features.colorHist
+                                    colorHist = features.colorHist,
+                                    regions = features.regions
                                 )
                             )
                             newlyIndexed++
