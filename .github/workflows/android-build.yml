@@ -52,18 +52,27 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/photomatch-release.jks" >> "$GITHUB_ENV"
           fi
 
-      - name: Download Meta DINOv3-ViT-S/16 INT8 ONNX model (LVD-1689M)
+      - name: Download Meta DINOv3-ViT-S/16 INT8 + PaddleOCR PP-OCRv5 Mobile ONNX models
         run: |
           rm -rf app/src/main/assets
-          mkdir -p app/src/main/assets/dinov3
+          mkdir -p app/src/main/assets/dinov3 app/src/main/assets/ocr
           curl -fL "https://huggingface.co/onnx-community/dinov3-vits16-pretrain-lvd1689m-ONNX/resolve/main/onnx/model_quantized.onnx" \
             -o app/src/main/assets/dinov3/model_quantized.onnx
           curl -fL "https://huggingface.co/onnx-community/dinov3-vits16-pretrain-lvd1689m-ONNX/resolve/main/onnx/model_quantized.onnx_data" \
             -o app/src/main/assets/dinov3/model_quantized.onnx_data
-          ls -lh app/src/main/assets/dinov3/
-          printf "%s\n%s\n" \
+          curl -fL "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx/resolve/main/ppocrv5_det.onnx" \
+            -o app/src/main/assets/ocr/ppocrv5_det.onnx
+          curl -fL "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx/resolve/main/ppocrv5_rec.onnx" \
+            -o app/src/main/assets/ocr/ppocrv5_rec.onnx
+          curl -fL "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt" \
+            -o app/src/main/assets/ocr/ppocrv5_dict.txt
+          ls -lh app/src/main/assets/dinov3/ app/src/main/assets/ocr/
+          printf "%s\n%s\n%s\n%s\n%s\n" \
             "7686e8c849202c4fdd67d1cd336449c29bdddbcca535d765d3014f50d04d516d  app/src/main/assets/dinov3/model_quantized.onnx" \
             "51572f7fc3c272eb574a70509ea1eeb7e674e5ca2cd96fec1632edb38983d529  app/src/main/assets/dinov3/model_quantized.onnx_data" \
+            "1eb7b4f7ab657ebd1c66d5f79bca7497f29768a2e3c15e52daecbba1a8e4a039  app/src/main/assets/ocr/ppocrv5_det.onnx" \
+            "243a0f06d826761323e9045e9b113ab2c191c3aa50565585e628300b8eda0224  app/src/main/assets/ocr/ppocrv5_rec.onnx" \
+            "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b  app/src/main/assets/ocr/ppocrv5_dict.txt" \
             | sha256sum -c -
 
       - name: Run unit tests and build signed release APK
@@ -94,17 +103,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          NOTES="### ${TAG} DINOv3 端侧极限精准大版本（第一档 + DINOv3 + 多区域建档）
-          - **换核 Meta DINOv3-ViT-S/16（16.9 亿图训练，仅 20.9MB 离线 INT8）**：比 DINOv2 训练量提升 12 倍，原生支持动态分辨率（建库 224px / 精排与终审 256px 高清）与 Gram 局部纹理锚定，极近似款式分辨力大幅跃升
-          - **多区域拆图建档（INT8 压缩存储）**：每张图同时建档整图 + 4 方向局部子特征 + 宽图左右半幅/前景主体独立裁剪特征，一张展厅图拍多套家具也不漏召回
-          - **相册域均值去偏（Gallery Mean Centering）**：自动抵消展厅/地板/灯光共性背景向量，大幅拉开不同款产品的相似度分差
-          - **α-QE 多角度接力召回**：用前 3 名高分同款拓展查询原型再补召回一轮，把大侧角与远景杂乱图一把捞回前排
-          - **Stage-3 定位放大贴脸终审 + 多图联合搜**：根据局部匹配坐标自动裁出候选图里的目标产品，放大到 256px 贴脸复核；结果页新增「+加图」支持最多 3 张不同角度联合搜同款
-          - **升级提示**：升级至全新 DINOv3 多区域索引库后，首次打开会弹出目录选择器重建高精度索引（建议仅勾选产品目录加速建库）"
+          NOTES="### ${TAG} 以图找图 × 全能离线扫描王一体化版（免重扫相册无感升级）
+          - **底部悬浮双 Tab 极简切换**：在原有「以图找图（DINOv3 三阶贴脸终审）」旁新增完整「扫描王」工作台，延续曜石黑 × 象牙白极简高级美学
+          - **高清文件扫描 & 5 大专业滤镜**：自动四边识别 + 交互式四角透视拉平，支持「去阴影 / 锐利彩色 / 黑白打印 / 去红蓝手写 / 原图」，多页连续拍摄/导入并一键存相册或导出多页 A4 PDF 发微信
+          - **100% 离线中英文 OCR 提字 & 导 Word (.docx)**：内置开源顶尖 PaddleOCR PP-OCRv5 Mobile ONNX（18,383 字全量中英词表），全程离线免联网、免会员提取文字，支持直接编辑、一键复制、发微信或导出原生 Word \`.docx\` 文档
+          - **证件 1:1 A4 拼图 & 防盗水印**：身份证/营业执照正反面精确按 \`85.6mm × 54mm\` 国际标准 1:1 排入 A4，一键满屏斜铺自定义防盗水印
+          - **电子手写签名 & 原生 PDF 工具箱**：黑/蓝墨水手写透明签章落款，内置 PDF 转高清图、PDF 合并、按页码范围拆分、PDF 批量加防盗水印
+          - **无感升级说明**：完整保留 \`v2.0.0\` 已建立的 DINOv3 相册多区域索引库（\`DB_VERSION = 4\`），应用内一键升级后无需重新扫描相册！"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" \
-              --title "${TAG} 以图找图（DINOv3 + 多区域建档 + 三阶贴脸终审版）" \
+              --title "${TAG} 以图找图 × 全能离线扫描王一体化版" \
               --notes "$NOTES"
           fi

@@ -41,8 +41,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
@@ -108,6 +110,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var db: PhotoIndexDb
     private lateinit var folderPrefs: FolderPreferences
     private lateinit var engine: ImageEmbeddingEngine
+    private lateinit var ocrEngine: OfflineOcrEngine
     private lateinit var indexer: GalleryIndexer
     private val sharedQueryUri = mutableStateOf<Uri?>(null)
 
@@ -116,6 +119,7 @@ class MainActivity : ComponentActivity() {
         db = PhotoIndexDb(applicationContext)
         folderPrefs = FolderPreferences(applicationContext)
         engine = ImageEmbeddingEngine(applicationContext)
+        ocrEngine = OfflineOcrEngine(applicationContext)
         indexer = GalleryIndexer(applicationContext, db, engine)
         handleIncomingIntent(intent)
 
@@ -135,6 +139,7 @@ class MainActivity : ComponentActivity() {
                     db = db,
                     folderPrefs = folderPrefs,
                     engine = engine,
+                    ocrEngine = ocrEngine,
                     indexer = indexer,
                     incomingSharedUri = sharedQueryUri.value,
                     onConsumeSharedUri = { sharedQueryUri.value = null }
@@ -163,6 +168,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        ocrEngine.close()
         engine.close()
         db.close()
         super.onDestroy()
@@ -174,12 +180,14 @@ private fun PhotoMatchScreen(
     db: PhotoIndexDb,
     folderPrefs: FolderPreferences,
     engine: ImageEmbeddingEngine,
+    ocrEngine: OfflineOcrEngine,
     indexer: GalleryIndexer,
     incomingSharedUri: Uri?,
     onConsumeSharedUri: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var activeTab by remember { mutableStateOf(0) } // 0 = 以图找图, 1 = 扫描王
 
     val galleryPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_IMAGES
@@ -586,6 +594,7 @@ private fun PhotoMatchScreen(
 
     LaunchedEffect(incomingSharedUri, hasGalleryPerm) {
         if (incomingSharedUri != null) {
+            activeTab = 0
             if (hasGalleryPerm) {
                 runSearch(incomingSharedUri)
                 onConsumeSharedUri()
@@ -606,6 +615,19 @@ private fun PhotoMatchScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
+        if (activeTab == 1) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 18.dp)
+            ) {
+                ScannerTabContent(
+                    engine = engine,
+                    ocrEngine = ocrEngine,
+                    onToast = ::showToast
+                )
+            }
+        } else {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -783,6 +805,13 @@ private fun PhotoMatchScreen(
                 }
             } else if (queryUri == null) {
                 // === HOME VIEW: Editorial Hero Search Card + Quick Recent Filmstrip ===
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 86.dp)
+                ) {
                 if (buckets.isNotEmpty()) {
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -967,6 +996,7 @@ private fun PhotoMatchScreen(
                             )
                         }
                     }
+                }
                 }
             } else {
                 // === ACTIVE SEARCH RESULTS VIEW ===
@@ -1267,7 +1297,7 @@ private fun PhotoMatchScreen(
                 } else {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(2),
-                        contentPadding = PaddingValues(bottom = 24.dp),
+                        contentPadding = PaddingValues(bottom = 86.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
@@ -1293,15 +1323,55 @@ private fun PhotoMatchScreen(
                 }
             }
         }
+        }
 
-        // Transient bottom floating toast capsule (never pollutes layout)
+        // Floating Minimalist Bottom Tab Pill: 以图找图 | 扫描王
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 14.dp),
+            shape = RoundedCornerShape(100.dp),
+            color = Color(0xF0151519),
+            border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+            shadowElevation = 8.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val tabs = listOf("以图找图", "扫描王")
+                tabs.forEachIndexed { idx, label ->
+                    val selected = activeTab == idx
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(100.dp))
+                            .background(if (selected) MinimalPalette.Ivory else Color.Transparent)
+                            .clickable { activeTab = idx }
+                            .padding(horizontal = 22.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) MinimalPalette.Ink else MinimalPalette.Muted,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+
+        // Transient bottom floating toast capsule (lifted cleanly above bottom tab dock)
         AnimatedVisibility(
             visible = toastMessage != null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 24.dp, start = 24.dp, end = 24.dp)
+                .padding(bottom = 76.dp, start = 24.dp, end = 24.dp)
         ) {
             toastMessage?.let { msg ->
                 Surface(
