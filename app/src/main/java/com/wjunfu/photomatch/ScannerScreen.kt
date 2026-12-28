@@ -141,15 +141,14 @@ fun ScannerTabContent(
     var showAiConfigDialog by remember { mutableStateOf(false) }
     var electronicDraft by remember { mutableStateOf<ElectronicContractDraft?>(null) }
 
-    fun renderPageToDisk(
-        sourceUri: Uri,
+    fun renderBitmapToDisk(
+        raw: Bitmap,
         quad: DocQuad,
         filter: ScanFilter,
         watermark: String,
         signaturePath: String?,
         outFile: File
     ): Boolean {
-        val raw = engine.decodePreparedBitmap(sourceUri, maxEdge = 2200) ?: return false
         var warped: Bitmap? = null
         var filtered: Bitmap? = null
         var signed: Bitmap? = null
@@ -178,11 +177,26 @@ fun ScannerTabContent(
         } catch (_: Throwable) {
             false
         } finally {
-            raw.recycle()
             warped?.recycle()
             filtered?.recycle()
             signed?.recycle()
             finalBmp?.recycle()
+        }
+    }
+
+    fun renderPageToDisk(
+        sourceUri: Uri,
+        quad: DocQuad,
+        filter: ScanFilter,
+        watermark: String,
+        signaturePath: String?,
+        outFile: File
+    ): Boolean {
+        val raw = engine.decodePreparedBitmap(sourceUri, maxEdge = 2200) ?: return false
+        return try {
+            renderBitmapToDisk(raw, quad, filter, watermark, signaturePath, outFile)
+        } finally {
+            raw.recycle()
         }
     }
 
@@ -246,7 +260,7 @@ fun ScannerTabContent(
     fun ingestDocumentUris(uris: List<Uri>, autoConvertContract: Boolean = false) {
         if (uris.isEmpty() || isProcessing) return
         isProcessing = true
-        processingLabel = if (uris.size == 1) "自动切边并生成高清电子件…" else "批量生成 ${uris.size} 页高清电子件…"
+        processingLabel = if (uris.size == 1) "自动识别四角并透视拉平…" else "批量自动拉平 ${uris.size} 页高清电子件…"
         scope.launch {
             var addedCount = 0
             try {
@@ -254,27 +268,23 @@ fun ScannerTabContent(
                 for (uri in uris) {
                     val pageId = System.currentTimeMillis() + addedCount
                     val outFile = File(scanDir, "page_$pageId.jpg")
-                    val quad = withContext(Dispatchers.IO) {
-                        val preview = engine.decodePreparedBitmap(uri, maxEdge = 720)
-                        if (preview != null) {
-                            try {
-                                ScannerEngine.detectDocumentQuad(preview)
-                            } finally {
-                                preview.recycle()
-                            }
-                        } else {
-                            DocQuad()
+                    // Single unified high-res decode: auto-detect corners + warp + trim + HD_CONTRACT in one shot!
+                    val detectedQuad: DocQuad? = withContext(Dispatchers.IO) {
+                        val raw = engine.decodePreparedBitmap(uri, maxEdge = 2200) ?: return@withContext null
+                        try {
+                            val q = ScannerEngine.detectDocumentQuad(raw)
+                            val ok = renderBitmapToDisk(raw, q, ScanFilter.HD_CONTRACT, "", null, outFile)
+                            if (ok) q else null
+                        } finally {
+                            raw.recycle()
                         }
                     }
-                    val ok = withContext(Dispatchers.IO) {
-                        renderPageToDisk(uri, quad, ScanFilter.HD_CONTRACT, "", null, outFile)
-                    }
-                    if (ok) {
+                    if (detectedQuad != null) {
                         pages.add(
                             ScannedPage(
                                 id = pageId,
                                 sourceUri = uri,
-                                quad = quad,
+                                quad = detectedQuad,
                                 filter = ScanFilter.HD_CONTRACT,
                                 renderedPath = outFile.absolutePath
                             )
@@ -284,6 +294,9 @@ fun ScannerTabContent(
                 }
                 if (addedCount > 0) {
                     activeIndex = pages.lastIndex
+                    if (!autoConvertContract) {
+                        onToast("已自动切边拉平 · 高清电子件")
+                    }
                 } else {
                     onToast("无法读取图片，请重试")
                 }

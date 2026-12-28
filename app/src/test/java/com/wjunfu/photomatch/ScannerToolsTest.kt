@@ -31,6 +31,33 @@ class ScannerToolsTest {
     }
 
     @Test
+    fun detectDocumentQuad_ignoresDeskLampGlareAndSpeckles() {
+        val w = 120
+        val h = 160
+        // Dark granite desk with bright left-side lamp glare (luma ~145) + bright speckles
+        val pixels = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val glare = if (x < 22 && y > 95) 144 else 58
+            val speckle = if ((x * 37 + y * 17) % 41 == 0) 210 else glare
+            rgb(speckle, speckle, speckle)
+        }
+        // Bright white paper in [26..98, 22..136]
+        for (y in 22..136) {
+            for (x in 26..98) {
+                pixels[y * w + x] = rgb(225, 225, 222)
+            }
+        }
+
+        val quad = ScannerEngine.detectDocumentQuadFromPixels(pixels, w, h)
+        assertTrue("Quad should be convex", quad.isConvex())
+        assertEquals(26f / (w - 1), quad.tl.x, 0.05f)
+        assertEquals(22f / (h - 1), quad.tl.y, 0.05f)
+        assertEquals(98f / (w - 1), quad.br.x, 0.05f)
+        assertEquals(136f / (h - 1), quad.br.y, 0.05f)
+    }
+
+    @Test
     fun hdContract_liftsShadowsDarkensFaintTextAndPreservesRedSeal() {
         val w = 96
         val h = 96
