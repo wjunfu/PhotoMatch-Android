@@ -142,14 +142,20 @@ object ScannerEngine {
             }
         }
 
-        // Otsu threshold on neutral-paper score
+        // Otsu threshold on neutral-paper score (use plateau midpoint so gaps pick the true center!)
         var sumAll = 0.0
         for (t in 0..255) sumAll += t * hist[t]
         var sumB = 0.0
         var wB = 0
         var bestVar = -1.0
-        var otsu = 128
+        var otsuStart = 128
+        var otsuEnd = 128
+        var p85 = 210
+        var cum = 0
+        val target85 = (total * 0.85).toInt()
         for (t in 0..255) {
+            cum += hist[t]
+            if (cum >= target85 && p85 == 210 && t > 60) p85 = t
             wB += hist[t]
             if (wB == 0) continue
             val wF = total - wB
@@ -159,11 +165,15 @@ object ScannerEngine {
             val mF = (sumAll - sumB) / wF
             val diff = mB - mF
             val between = wB.toDouble() * wF.toDouble() * diff * diff
-            if (between > bestVar) {
+            if (between > bestVar + 1e-6) {
                 bestVar = between
-                otsu = t
+                otsuStart = t
+                otsuEnd = t
+            } else if (bestVar > 0.0 && abs(between - bestVar) <= 1e-6) {
+                otsuEnd = t
             }
         }
+        val otsu = (otsuStart + otsuEnd) / 2
 
         var borderSum = 0L
         var borderCount = 0
@@ -176,16 +186,17 @@ object ScannerEngine {
             borderCount += 2
         }
         val borderMean = (borderSum / max(1, borderCount)).toInt()
-        val paperIsBright = borderMean < otsu + 16
+        val paperIsBright = borderMean < otsu + 24
 
         val thresholds = linkedSetOf(
-            (otsu - 12).coerceIn(80, 220),
+            (otsu - 10).coerceIn(80, 220),
             otsu.coerceIn(80, 220),
-            (otsu + 12).coerceIn(80, 225),
-            (otsu + 24).coerceIn(80, 225)
+            (otsu + 16).coerceIn(80, 225),
+            ((otsu + p85) / 2).coerceIn(90, 225),
+            (p85 - 32).coerceIn(95, 225)
         )
         if (paperIsBright && borderMean < 150) {
-            thresholds.add((borderMean + 38).coerceIn(85, 220))
+            thresholds.add((borderMean + 40).coerceIn(85, 220))
         }
 
         val invW = 1f / (w - 1).toFloat()
