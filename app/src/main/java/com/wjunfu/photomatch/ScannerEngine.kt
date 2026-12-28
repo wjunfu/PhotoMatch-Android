@@ -302,14 +302,15 @@ object ScannerEngine {
         if (n == 0 || filter == ScanFilter.ORIGINAL) return src.copyOf()
 
         // Step 1: Fast downscaled local bright-paper illumination map (eliminates uneven shadows!)
-        val ds = max(1, min(w, h) / 96)
+        // Morphological max-dilation before smoothing ensures bold titles/logos/QR codes never wash out.
+        val ds = max(1, min(w, h) / 48)
         val sw = max(4, (w + ds - 1) / ds)
         val sh = max(4, (h + ds - 1) / ds)
         val bgR = FloatArray(sw * sh)
         val bgG = FloatArray(sw * sh)
         val bgB = FloatArray(sw * sh)
 
-        // Take local 85th-percentile / bright maximum per block to track paper color while ignoring dark ink
+        // Take local bright maximum per block to track paper color while ignoring dark ink
         for (by in 0 until sh) {
             val y0 = by * ds
             val y1 = min(h, y0 + ds)
@@ -339,7 +340,10 @@ object ScannerEngine {
                 bgB[idx] = maxB.toFloat()
             }
         }
-        // Smooth illumination envelope twice (radius 4 on ~96px grid -> silky shadow estimation)
+        // Morphological closing (max-dilate radius 4 + smooth blur radius 4 on ~48px grid)
+        dilateMaxSeparable(bgR, sw, sh, radius = 4)
+        dilateMaxSeparable(bgG, sw, sh, radius = 4)
+        dilateMaxSeparable(bgB, sw, sh, radius = 4)
         boxBlurSeparable(bgR, sw, sh, radius = 4)
         boxBlurSeparable(bgG, sw, sh, radius = 4)
         boxBlurSeparable(bgB, sw, sh, radius = 4)
@@ -534,6 +538,35 @@ object ScannerEngine {
         val top = v00 + (v10 - v00) * tx
         val bot = v01 + (v11 - v01) * tx
         return top + (bot - top) * ty
+    }
+
+    private fun dilateMaxSeparable(data: FloatArray, w: Int, h: Int, radius: Int) {
+        val tmp = FloatArray(data.size)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                var m = 0f
+                val x0 = max(0, x - radius)
+                val x1 = min(w - 1, x + radius)
+                for (k in x0..x1) {
+                    val v = data[row + k]
+                    if (v > m) m = v
+                }
+                tmp[row + x] = m
+            }
+        }
+        for (x in 0 until w) {
+            for (y in 0 until h) {
+                var m = 0f
+                val y0 = max(0, y - radius)
+                val y1 = min(h - 1, y + radius)
+                for (k in y0..y1) {
+                    val v = tmp[k * w + x]
+                    if (v > m) m = v
+                }
+                data[y * w + x] = m
+            }
+        }
     }
 
     private fun boxBlurSeparable(data: FloatArray, w: Int, h: Int, radius: Int) {
