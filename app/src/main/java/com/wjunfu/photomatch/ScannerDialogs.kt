@@ -35,9 +35,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -84,6 +88,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -274,19 +279,53 @@ fun QuadAdjustDialog(
 }
 
 /**
- * Editable offline PP-OCRv5 result dialog with Copy, Export Word (.docx), and Share to WeChat.
+ * Full Electronic Contract Studio Dialog:
+ * - Tab 0 ("电子版预览"): Live computer-typeset A4 electronic contract preview (zero photo traces!)
+ * - Tab 1 ("编辑内容"): Directly edit party names, prices, dates, or table cells; copy or run Cloud AI re-parse
+ * - Tab 2 ("AI 核对"): One-tap AI contract key-facts & risk audit (when free Cloud AI is configured)
+ * - 1-tap export bar: Save HD A4 Images to Gallery / Share A4 Image to WeChat / Vector PDF / Word (.docx)
  */
 @Composable
-fun OcrResultDialog(
-    initialText: String,
-    lineCount: Int,
+fun ElectronicContractDialog(
+    initialMarkdown: String,
+    sourceEngineLabel: String,
     elapsedMs: Long,
+    aiConfig: CloudAiConfig,
+    onRequestCloudAiReparse: (() -> Unit)? = null,
+    onOpenAiSettings: () -> Unit,
     onDismiss: () -> Unit,
     onToast: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var editableText by remember(initialText) { mutableStateOf(initialText) }
+    var markdown by remember(initialMarkdown) { mutableStateOf(initialMarkdown) }
+    var activeTab by remember { mutableIntStateOf(0) } // 0 = 电子版预览, 1 = 编辑内容, 2 = AI 核对
+    var previewPages by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var previewIndex by remember { mutableIntStateOf(0) }
+    var isRendering by remember { mutableStateOf(false) }
+    var isExporting by remember { mutableStateOf(false) }
+    var aiReviewText by remember { mutableStateOf<String?>(null) }
+    var isReviewing by remember { mutableStateOf(false) }
+
+    // Re-render A4 electronic preview whenever markdown changes or preview tab is selected
+    LaunchedEffect(markdown, activeTab) {
+        if (activeTab == 0) {
+            isRendering = true
+            val rendered = ContractRenderer.renderToA4Bitmaps(markdown)
+            val old = previewPages
+            previewPages = rendered
+            previewIndex = previewIndex.coerceIn(0, max(0, rendered.size - 1))
+            old.forEach { it.recycle() }
+            isRendering = false
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            previewPages.forEach { it.recycle() }
+            previewPages = emptyList()
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -294,102 +333,411 @@ fun OcrResultDialog(
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.94f)
+                .fillMaxWidth(0.95f)
                 .clip(RoundedCornerShape(24.dp))
                 .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(24.dp)),
             color = MinimalPalette.Surface
         ) {
-            Column(modifier = Modifier.padding(18.dp)) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                // Header
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("离线文字识别 · PP-OCRv5", color = MinimalPalette.Ivory, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(
+                            text = "电子合同工作台",
+                            color = MinimalPalette.Ivory,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
                         Spacer(Modifier.height(2.dp))
-                        Text("共识别 $lineCount 行 · 耗时 ${elapsedMs}ms · 可直接编辑", color = MinimalPalette.Muted, fontSize = 12.sp)
+                        Text(
+                            text = "$sourceEngineLabel · ${elapsedMs}ms · 可改字重排",
+                            color = MinimalPalette.Muted,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = editableText,
-                    onValueChange = { editableText = it },
-                    placeholder = { Text("未识别到文字，可尝试先用「去阴影」增强后再提取", color = MinimalPalette.Subtle, fontSize = 13.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = MinimalPalette.Ivory,
-                        unfocusedTextColor = MinimalPalette.Ivory,
-                        focusedBorderColor = MinimalPalette.Platinum,
-                        unfocusedBorderColor = MinimalPalette.Hairline,
-                        focusedContainerColor = MinimalPalette.Bg,
-                        unfocusedContainerColor = MinimalPalette.Bg
-                    ),
-                    shape = RoundedCornerShape(14.dp),
+                Spacer(Modifier.height(10.dp))
+
+                // Segmented tabs: 电子版预览 | 编辑内容 | AI 核对
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(260.dp)
-                )
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MinimalPalette.Bg)
+                        .border(0.6.dp, MinimalPalette.Hairline, RoundedCornerShape(12.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    val tabTitles = listOf("电子版预览", "编辑内容", "AI 核对")
+                    tabTitles.forEachIndexed { idx, label ->
+                        val sel = activeTab == idx
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (sel) MinimalPalette.Ivory else Color.Transparent)
+                                .clickable {
+                                    activeTab = idx
+                                    if (idx == 2 && aiReviewText == null && !isReviewing && aiConfig.isConfigured && markdown.isNotBlank()) {
+                                        isReviewing = true
+                                        scope.launch {
+                                            val res = CloudVisionAi.reviewContract(markdown, aiConfig)
+                                            res.onSuccess { aiReviewText = it }
+                                                .onFailure { onToast("AI 核对失败：${it.message ?: "请检查网络"}") }
+                                            isReviewing = false
+                                        }
+                                    }
+                                }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (sel) MinimalPalette.Ink else MinimalPalette.Muted,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
 
-                Spacer(Modifier.height(14.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.height(10.dp))
+
+                // Tab Body
+                when (activeTab) {
+                    0 -> {
+                        // Live A4 electronic contract preview
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(360.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xFF141418))
+                                .border(0.6.dp, MinimalPalette.Hairline, RoundedCornerShape(14.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val bmp = previewPages.getOrNull(previewIndex)
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "电子合同预览",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(6.dp)
+                                )
+                            } else if (isRendering) {
+                                CircularProgressIndicator(color = MinimalPalette.Ivory, strokeWidth = 2.dp)
+                            } else {
+                                Text("暂无内容，请切到「编辑内容」录入或检查识别结果", color = MinimalPalette.Muted, fontSize = 12.sp)
+                            }
+
+                            if (previewPages.size > 1) {
+                                Surface(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 8.dp),
+                                    shape = RoundedCornerShape(100.dp),
+                                    color = Color(0xD909090B)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Text(
+                                            text = "上一页",
+                                            color = if (previewIndex > 0) MinimalPalette.Ivory else MinimalPalette.Subtle,
+                                            fontSize = 11.5.sp,
+                                            modifier = Modifier.clickable(enabled = previewIndex > 0) { previewIndex-- }
+                                        )
+                                        Text(
+                                            text = "${previewIndex + 1} / ${previewPages.size}",
+                                            color = MinimalPalette.Platinum,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = "下一页",
+                                            color = if (previewIndex + 1 < previewPages.size) MinimalPalette.Ivory else MinimalPalette.Subtle,
+                                            fontSize = 11.5.sp,
+                                            modifier = Modifier.clickable(enabled = previewIndex + 1 < previewPages.size) { previewIndex++ }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    1 -> {
+                        // Direct Markdown / Text Editor
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            OutlinedTextField(
+                                value = markdown,
+                                onValueChange = { markdown = it },
+                                placeholder = {
+                                    Text("支持 # 居中标题、## 章节、| 表格列1 | 列2 |", color = MinimalPalette.Subtle, fontSize = 12.sp)
+                                },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = MinimalPalette.Ivory,
+                                    unfocusedTextColor = MinimalPalette.Ivory,
+                                    focusedBorderColor = MinimalPalette.Platinum,
+                                    unfocusedBorderColor = MinimalPalette.Hairline,
+                                    focusedContainerColor = MinimalPalette.Bg,
+                                    unfocusedContainerColor = MinimalPalette.Bg
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(310.dp)
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    modifier = Modifier.weight(1f).height(40.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("Contract", markdown))
+                                        onToast("已复制全文")
+                                    }
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("复制全文", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                                }
+                                if (onRequestCloudAiReparse != null) {
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1.3f).height(40.dp),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = MinimalPalette.SurfaceAlt,
+                                            contentColor = MinimalPalette.Ivory
+                                        ),
+                                        onClick = {
+                                            if (aiConfig.isConfigured) {
+                                                onRequestCloudAiReparse()
+                                            } else {
+                                                onOpenAiSettings()
+                                            }
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = if (aiConfig.isConfigured) "云端 AI 重新精排" else "接入免费 AI 精排",
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        // AI Contract Summary & Risk Audit
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(360.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MinimalPalette.Bg)
+                                .border(0.6.dp, MinimalPalette.Hairline, RoundedCornerShape(14.dp))
+                                .padding(14.dp)
+                        ) {
+                            when {
+                                !aiConfig.isConfigured -> {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MinimalPalette.Platinum, modifier = Modifier.size(28.dp))
+                                        Spacer(Modifier.height(10.dp))
+                                        Text("配置免费云端 AI 解锁合同核对", color = MinimalPalette.Ivory, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            "支持智谱免费 GLM-4V-Flash / Google 免费 Gemini，自动核对甲乙方、金额、定金、交期与风险点",
+                                            color = MinimalPalette.Muted,
+                                            fontSize = 12.sp
+                                        )
+                                        Spacer(Modifier.height(14.dp))
+                                        Button(
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = MinimalPalette.Ivory, contentColor = MinimalPalette.Ink),
+                                            onClick = onOpenAiSettings
+                                        ) {
+                                            Text("立即配置（免绑卡）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                                isReviewing -> {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        CircularProgressIndicator(color = MinimalPalette.Ivory, strokeWidth = 2.dp)
+                                        Spacer(Modifier.height(10.dp))
+                                        Text("${aiConfig.provider.displayName} 正在核对条款与金额…", color = MinimalPalette.Muted, fontSize = 12.5.sp)
+                                    }
+                                }
+                                else -> {
+                                    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                                        Text(
+                                            text = aiReviewText ?: "点击上方标签开始 AI 核对",
+                                            color = MinimalPalette.Ivory,
+                                            fontSize = 13.sp,
+                                            lineHeight = 20.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                // 1-tap Export Bar: Save HD Image | Share Image | Vector PDF | Word
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
-                        modifier = Modifier.weight(1f).height(46.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        enabled = !isExporting && markdown.isNotBlank(),
+                        shape = RoundedCornerShape(11.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
                         onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("OCR", editableText))
-                            onToast("已复制全部文字")
+                            isExporting = true
+                            scope.launch {
+                                val saved = withContext(Dispatchers.IO) {
+                                    val bmps = ContractRenderer.renderToA4Bitmaps(markdown)
+                                    var cnt = 0
+                                    val ts = System.currentTimeMillis()
+                                    bmps.forEachIndexed { idx, bmp ->
+                                        try {
+                                            if (PdfToolbox.saveBitmapToGallery(context, bmp, "Contract_${ts}_p${idx + 1}") != null) {
+                                                cnt++
+                                            }
+                                        } finally {
+                                            bmp.recycle()
+                                        }
+                                    }
+                                    cnt
+                                }
+                                isExporting = false
+                                onToast("已存 $saved 张全新高清电子合同图到相册")
+                            }
                         }
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("复制", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                        Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("存电子图", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                     }
+
                     OutlinedButton(
-                        modifier = Modifier.weight(1.2f).height(46.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        enabled = !isExporting && markdown.isNotBlank(),
+                        shape = RoundedCornerShape(11.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
                         onClick = {
+                            isExporting = true
+                            scope.launch {
+                                val file = withContext(Dispatchers.IO) {
+                                    val bmps = ContractRenderer.renderToA4Bitmaps(markdown)
+                                    val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                    val out = File(dir, "ElectronicContract_${System.currentTimeMillis()}.jpg")
+                                    bmps.firstOrNull()?.let { first ->
+                                        FileOutputStream(out).use { fos ->
+                                            first.compress(Bitmap.CompressFormat.JPEG, 95, fos)
+                                        }
+                                    }
+                                    bmps.forEach { it.recycle() }
+                                    out
+                                }
+                                isExporting = false
+                                if (file.exists() && file.length() > 0) {
+                                    PdfToolbox.shareFile(context, file, "image/jpeg", "发送电子合同图片")
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("发微信图", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
+                    }
+
+                    Button(
+                        modifier = Modifier.weight(1.1f).height(44.dp),
+                        enabled = !isExporting && markdown.isNotBlank(),
+                        shape = RoundedCornerShape(11.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MinimalPalette.Ivory, contentColor = MinimalPalette.Ink),
+                        onClick = {
+                            isExporting = true
                             scope.launch {
                                 val file = withContext(Dispatchers.IO) {
                                     val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-                                    val out = File(dir, "OCR_${System.currentTimeMillis()}.docx")
-                                    DocxExporter.exportTextToDocx("扫描提取文档", editableText, out)
+                                    val out = File(dir, "ElectronicContract_${System.currentTimeMillis()}.pdf")
+                                    ContractRenderer.renderToVectorPdf(markdown, out)
                                 }
+                                isExporting = false
+                                PdfToolbox.shareFile(context, file, "application/pdf", "发送矢量电子 PDF")
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("矢量PDF", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
+
+                    OutlinedButton(
+                        modifier = Modifier.weight(0.85f).height(44.dp),
+                        enabled = !isExporting && markdown.isNotBlank(),
+                        shape = RoundedCornerShape(11.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
+                        onClick = {
+                            isExporting = true
+                            scope.launch {
+                                val file = withContext(Dispatchers.IO) {
+                                    val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                    val out = File(dir, "ElectronicContract_${System.currentTimeMillis()}.docx")
+                                    DocxExporter.exportMarkdownToDocx(markdown, out)
+                                }
+                                isExporting = false
                                 PdfToolbox.shareFile(
                                     context,
                                     file,
                                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                    "导出 Word 文档"
+                                    "发送 Word 文档"
                                 )
                             }
                         }
                     ) {
-                        Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("转 Word", fontSize = 13.sp, maxLines = 1, softWrap = false)
-                    }
-                    Button(
-                        modifier = Modifier.weight(1.1f).height(46.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = MinimalPalette.Ivory, contentColor = MinimalPalette.Ink),
-                        onClick = {
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, editableText)
-                            }
-                            context.startActivity(Intent.createChooser(intent, "发送文字到微信"))
-                        }
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("发微信", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(2.dp))
+                        Text("Word", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -642,7 +990,7 @@ fun IdCardComposerDialog(
                     val q = ScannerEngine.detectDocumentQuad(raw)
                     val warped = ScannerEngine.perspectiveWarp(raw, q, maxEdge = 1200)
                     raw.recycle()
-                    val clean = ScannerEngine.applyScanFilter(warped, ScanFilter.CRISP_COLOR)
+                    val clean = ScannerEngine.applyScanFilter(warped, ScanFilter.HD_CONTRACT)
                     warped.recycle()
                     clean
                 }
@@ -652,7 +1000,7 @@ fun IdCardComposerDialog(
                     val q = ScannerEngine.detectDocumentQuad(raw)
                     val warped = ScannerEngine.perspectiveWarp(raw, q, maxEdge = 1200)
                     raw.recycle()
-                    val clean = ScannerEngine.applyScanFilter(warped, ScanFilter.CRISP_COLOR)
+                    val clean = ScannerEngine.applyScanFilter(warped, ScanFilter.HD_CONTRACT)
                     warped.recycle()
                     clean
                 }
@@ -1016,6 +1364,202 @@ private fun PdfToolActionRow(
             Text(title, color = MinimalPalette.Ivory, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(2.dp))
             Text(subtitle, color = MinimalPalette.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/**
+ * Zero-credit-card Free Cloud Vision AI configuration dialog:
+ * Presets for Zhipu GLM-4V-Flash (free in China), Google Gemini 2.5 Flash (free tier),
+ * Aliyun Qwen-VL-Max, and Custom OpenAI-compatible vision endpoints.
+ */
+@Composable
+fun CloudAiConfigDialog(
+    initialConfig: CloudAiConfig,
+    onDismiss: () -> Unit,
+    onSave: (CloudAiConfig) -> Unit,
+    onToast: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var provider by remember(initialConfig) { mutableStateOf(initialConfig.provider) }
+    var apiKey by remember(initialConfig) { mutableStateOf(initialConfig.apiKey) }
+    var endpoint by remember(initialConfig) { mutableStateOf(initialConfig.endpoint) }
+    var model by remember(initialConfig) { mutableStateOf(initialConfig.model) }
+    var isTesting by remember { mutableStateOf(false) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .clip(RoundedCornerShape(24.dp))
+                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(24.dp)),
+            color = MinimalPalette.Surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("云端视觉 AI（免绑卡免费额度）", color = MinimalPalette.Ivory, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Spacer(Modifier.height(2.dp))
+                        Text("填好免费 Key 后，自动解锁复杂合同表格 1:1 精排与核对", color = MinimalPalette.Muted, fontSize = 12.sp)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                // Provider preset cards
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CloudAiProvider.entries.forEach { item ->
+                        val selected = provider == item
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    provider = item
+                                    endpoint = item.defaultEndpoint
+                                    model = item.defaultModel
+                                },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (selected) MinimalPalette.SurfaceAlt else MinimalPalette.Bg,
+                            border = BorderStroke(if (selected) 1.2.dp else 0.7.dp, if (selected) MinimalPalette.Ivory else MinimalPalette.Hairline)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.displayName, color = MinimalPalette.Ivory, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(item.keyUrlHint, color = MinimalPalette.Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(100.dp),
+                                    color = if (selected) MinimalPalette.Ivory else MinimalPalette.Surface
+                                ) {
+                                    Text(
+                                        text = item.badge,
+                                        color = if (selected) MinimalPalette.Ink else MinimalPalette.Muted,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("免费 API Key（仅加密存在本机）", color = MinimalPalette.Muted, fontSize = 12.sp) },
+                    placeholder = { Text("留空则自动使用本地离线识别引擎", color = MinimalPalette.Subtle, fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = MinimalPalette.Ivory,
+                        unfocusedTextColor = MinimalPalette.Ivory,
+                        focusedBorderColor = MinimalPalette.Platinum,
+                        unfocusedBorderColor = MinimalPalette.Hairline
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (provider == CloudAiProvider.CUSTOM_OPENAI) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = endpoint,
+                        onValueChange = { endpoint = it },
+                        label = { Text("接口地址 (Chat Completions URL)", color = MinimalPalette.Muted, fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = MinimalPalette.Ivory,
+                            unfocusedTextColor = MinimalPalette.Ivory,
+                            focusedBorderColor = MinimalPalette.Platinum,
+                            unfocusedBorderColor = MinimalPalette.Hairline
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = model,
+                        onValueChange = { model = it },
+                        label = { Text("视觉模型名", color = MinimalPalette.Muted, fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = MinimalPalette.Ivory,
+                            unfocusedTextColor = MinimalPalette.Ivory,
+                            focusedBorderColor = MinimalPalette.Platinum,
+                            unfocusedBorderColor = MinimalPalette.Hairline
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        enabled = !isTesting && apiKey.isNotBlank(),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
+                        onClick = {
+                            isTesting = true
+                            val cfg = CloudAiConfig(provider, apiKey.trim(), endpoint.trim(), model.trim())
+                            scope.launch {
+                                val res = CloudVisionAi.testConnection(cfg)
+                                isTesting = false
+                                res.onSuccess { onToast("连接成功：${provider.displayName}") }
+                                    .onFailure { onToast("连接失败：${it.message ?: "请核对 Key"}") }
+                            }
+                        }
+                    ) {
+                        Text(if (isTesting) "测试中…" else "测试连接", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                    }
+                    Button(
+                        modifier = Modifier.weight(1.3f).height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MinimalPalette.Ivory, contentColor = MinimalPalette.Ink),
+                        onClick = {
+                            val cfg = CloudAiConfig(
+                                provider = provider,
+                                apiKey = apiKey.trim(),
+                                endpoint = endpoint.trim().ifBlank { provider.defaultEndpoint },
+                                model = model.trim().ifBlank { provider.defaultModel }
+                            )
+                            onSave(cfg)
+                        }
+                    ) {
+                        Text(
+                            text = if (apiKey.isBlank()) "仅用离线引擎" else "保存并启用 AI",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
         }
     }
 }

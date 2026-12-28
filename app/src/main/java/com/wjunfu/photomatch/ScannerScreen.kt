@@ -33,16 +33,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.SaveAlt
-import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,9 +100,18 @@ private data class ScannedPage(
     val renderVersion: Int = 1
 )
 
+private data class ElectronicContractDraft(
+    val markdown: String,
+    val engineLabel: String,
+    val elapsedMs: Long
+)
+
 /**
- * Full offline Document Scanner & OCR tab ("扫描王") matching the app's
- * Obsidian x Ivory minimalist design language.
+ * Contract-focused Document Scanner & Electronic Contract Studio ("扫描王")
+ * matching the app's Obsidian x Ivory minimalist design language:
+ * - Pro HD_CONTRACT electronic reproduction (pure white paper, laser-black 9pt text, vivid red seal, color photos)
+ * - 1-tap "转电子合同": Free Cloud Vision AI (Zhipu GLM-4V-Flash / Gemini 2.5 Flash / Qwen-VL) or enhanced
+ *   red-seal-free tiled offline OCR -> editable Markdown -> A4 HD Image / Vector PDF / Word (.docx)
  */
 @Composable
 fun ScannerTabContent(
@@ -112,206 +121,247 @@ fun ScannerTabContent(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val aiPrefs = remember { CloudAiPrefs(context) }
 
+    var aiConfig by remember { mutableStateOf(aiPrefs.load()) }
     val pages = remember { mutableStateListOf<ScannedPage>() }
     var activeIndex by remember { mutableIntStateOf(0) }
     var isProcessing by remember { mutableStateOf(false) }
     var processingLabel by remember { mutableStateOf("") }
 
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
-    var nextActionMode by remember { mutableStateOf("SCAN") } // SCAN | OCR | ERASE_INK
+    var nextActionMode by remember { mutableStateOf("SCAN") } // SCAN | CONTRACT_CONVERT
 
+    // Dialog states
     var showQuadDialog by remember { mutableStateOf(false) }
     var showSignatureDialog by remember { mutableStateOf(false) }
     var showWatermarkDialog by remember { mutableStateOf(false) }
     var showIdCardDialog by remember { mutableStateOf(false) }
     var showPdfToolboxDialog by remember { mutableStateOf(false) }
+    var showAiConfigDialog by remember { mutableStateOf(false) }
+    var electronicDraft by remember { mutableStateOf<ElectronicContractDraft?>(null) }
 
-    var ocrDialogResult by remember { mutableStateOf<OcrResult?>(null) }
-
-    suspend fun renderPageToCache(
-        pageId: Long,
+    fun renderPageToDisk(
         sourceUri: Uri,
         quad: DocQuad,
         filter: ScanFilter,
         watermark: String,
-        signaturePath: String?
-    ): String? = withContext(Dispatchers.IO) {
-        val raw = engine.decodePreparedBitmap(sourceUri, maxEdge = 2048) ?: return@withContext null
-        try {
-            val warped = ScannerEngine.perspectiveWarp(raw, quad, maxEdge = 2000)
-            try {
-                var processed = ScannerEngine.applyScanFilter(warped, filter)
-                if (watermark.isNotBlank()) {
-                    val wm = PdfToolbox.stampWatermark(processed, watermark)
-                    processed.recycle()
-                    processed = wm
+        signaturePath: String?,
+        outFile: File
+    ): Boolean {
+        val raw = engine.decodePreparedBitmap(sourceUri, maxEdge = 2200) ?: return false
+        var warped: Bitmap? = null
+        var filtered: Bitmap? = null
+        var signed: Bitmap? = null
+        var finalBmp: Bitmap? = null
+        return try {
+            warped = ScannerEngine.perspectiveWarp(raw, quad, maxEdge = 2200)
+            filtered = ScannerEngine.applyScanFilter(warped, filter)
+            var current = filtered
+            if (!signaturePath.isNullOrBlank() && File(signaturePath).exists()) {
+                val sigBmp = BitmapFactory.decodeFile(signaturePath)
+                if (sigBmp != null) {
+                    signed = ScannerEngine.burnSignature(current, sigBmp)
+                    sigBmp.recycle()
+                    current = signed
                 }
-                if (signaturePath != null && File(signaturePath).exists()) {
-                    val sig = BitmapFactory.decodeFile(signaturePath)
-                    if (sig != null) {
-                        val signed = ScannerEngine.burnSignature(processed, sig)
-                        sig.recycle()
-                        processed.recycle()
-                        processed = signed
-                    }
-                }
-                val dir = File(context.cacheDir, "scans").apply { mkdirs() }
-                val outFile = File(dir, "page_${pageId}_${System.currentTimeMillis()}.jpg")
-                FileOutputStream(outFile).use { fos ->
-                    processed.compress(Bitmap.CompressFormat.JPEG, 92, fos)
-                }
-                processed.recycle()
-                outFile.absolutePath
-            } finally {
-                warped.recycle()
             }
+            if (watermark.isNotBlank()) {
+                finalBmp = PdfToolbox.stampWatermark(current, watermark)
+                current = finalBmp
+            }
+            outFile.parentFile?.mkdirs()
+            FileOutputStream(outFile).use { fos ->
+                current.compress(Bitmap.CompressFormat.JPEG, 94, fos)
+            }
+            true
         } catch (_: Throwable) {
-            null
+            false
         } finally {
             raw.recycle()
+            warped?.recycle()
+            filtered?.recycle()
+            signed?.recycle()
+            finalBmp?.recycle()
         }
     }
 
-    fun runOcrOnBitmapFile(path: String) {
+    fun convertActivePageToElectronicContract(preferCloudAi: Boolean = true) {
+        val page = pages.getOrNull(activeIndex) ?: return
+        if (isProcessing) return
         isProcessing = true
-        processingLabel = "PP-OCRv5 离线识别文字中…"
+        val useCloud = preferCloudAi && aiConfig.isConfigured
+        processingLabel = if (useCloud) {
+            "${aiConfig.provider.displayName} 正在识别合同与表格…"
+        } else {
+            "去红章 + 高清分块识别合同内容…"
+        }
         scope.launch {
             try {
-                val res = withContext(Dispatchers.IO) {
-                    val bmp = BitmapFactory.decodeFile(path) ?: return@withContext null
-                    try {
-                        ocrEngine.recognize(bmp)
-                    } finally {
-                        bmp.recycle()
-                    }
+                // Feed the clean warped original or HD page for maximum readability
+                val bmp = withContext(Dispatchers.IO) {
+                    BitmapFactory.decodeFile(page.renderedPath)
                 }
-                if (res != null) {
-                    ocrDialogResult = res
-                } else {
-                    onToast("无法读取图片")
+                if (bmp == null) {
+                    onToast("读取页面失败，请重试")
+                    return@launch
+                }
+                try {
+                    if (useCloud) {
+                        val cloudRes = CloudVisionAi.reconstructContractMarkdown(bmp, aiConfig)
+                        if (cloudRes.isSuccess) {
+                            val r = cloudRes.getOrThrow()
+                            electronicDraft = ElectronicContractDraft(
+                                markdown = r.markdown,
+                                engineLabel = "云端 AI · ${r.providerLabel}",
+                                elapsedMs = r.elapsedMs
+                            )
+                            return@launch
+                        } else {
+                            onToast("云端 AI 暂不可用，已自动切换离线引擎：${cloudRes.exceptionOrNull()?.message.orEmpty().take(36)}")
+                            processingLabel = "正在用离线引擎识别…"
+                        }
+                    }
+                    val offlineRes = ocrEngine.recognize(bmp)
+                    if (offlineRes.markdown.isBlank()) {
+                        onToast("未识别到文字，建议正对合同重拍或接入免费云端 AI")
+                    } else {
+                        electronicDraft = ElectronicContractDraft(
+                            markdown = offlineRes.markdown,
+                            engineLabel = "离线增强 · 去红章高清分块",
+                            elapsedMs = offlineRes.elapsedMs
+                        )
+                    }
+                } finally {
+                    bmp.recycle()
                 }
             } catch (e: Throwable) {
-                onToast("识别出错：${e.message ?: "请重试"}")
+                onToast("识别失败：${e.message ?: "请重试"}")
             } finally {
                 isProcessing = false
-                processingLabel = ""
             }
         }
     }
 
-    fun ingestImage(uri: Uri, mode: String) {
+    fun ingestDocumentUris(uris: List<Uri>, autoConvertContract: Boolean = false) {
+        if (uris.isEmpty() || isProcessing) return
         isProcessing = true
-        processingLabel = when (mode) {
-            "OCR" -> "正在拉平并离线提取文字…"
-            "ERASE_INK" -> "正在拉平并擦除红蓝手写…"
-            else -> "正在自动切边与透视矫正…"
-        }
+        processingLabel = if (uris.size == 1) "自动切边并生成高清电子件…" else "批量生成 ${uris.size} 页高清电子件…"
         scope.launch {
+            var addedCount = 0
             try {
-                val filter = if (mode == "ERASE_INK") ScanFilter.ERASE_COLOR_INK else ScanFilter.MAGIC_DESHADOW
-                val quad = withContext(Dispatchers.IO) {
-                    val bmp = engine.decodePreparedBitmap(uri, maxEdge = 1080)
-                    if (bmp != null) {
-                        try {
-                            ScannerEngine.detectDocumentQuad(bmp)
-                        } finally {
-                            bmp.recycle()
+                val scanDir = File(context.cacheDir, "scans").apply { mkdirs() }
+                for (uri in uris) {
+                    val pageId = System.currentTimeMillis() + addedCount
+                    val outFile = File(scanDir, "page_$pageId.jpg")
+                    val quad = withContext(Dispatchers.IO) {
+                        val preview = engine.decodePreparedBitmap(uri, maxEdge = 720)
+                        if (preview != null) {
+                            try {
+                                ScannerEngine.detectDocumentQuad(preview)
+                            } finally {
+                                preview.recycle()
+                            }
+                        } else {
+                            DocQuad()
                         }
-                    } else {
-                        DocQuad()
+                    }
+                    val ok = withContext(Dispatchers.IO) {
+                        renderPageToDisk(uri, quad, ScanFilter.HD_CONTRACT, "", null, outFile)
+                    }
+                    if (ok) {
+                        pages.add(
+                            ScannedPage(
+                                id = pageId,
+                                sourceUri = uri,
+                                quad = quad,
+                                filter = ScanFilter.HD_CONTRACT,
+                                renderedPath = outFile.absolutePath
+                            )
+                        )
+                        addedCount++
                     }
                 }
-                val id = System.currentTimeMillis()
-                val rendered = renderPageToCache(id, uri, quad, filter, "", null)
-                if (rendered != null) {
-                    val page = ScannedPage(
-                        id = id,
-                        sourceUri = uri,
-                        quad = quad,
-                        filter = filter,
-                        renderedPath = rendered
-                    )
-                    pages.add(page)
+                if (addedCount > 0) {
                     activeIndex = pages.lastIndex
-                    if (mode == "OCR") {
-                        runOcrOnBitmapFile(rendered)
-                        return@launch
-                    }
                 } else {
-                    onToast("无法读取该图片")
+                    onToast("无法读取图片，请重试")
                 }
             } finally {
-                if (mode != "OCR") {
-                    isProcessing = false
-                    processingLabel = ""
-                }
+                isProcessing = false
+            }
+            if (addedCount > 0 && autoConvertContract) {
+                convertActivePageToElectronicContract(preferCloudAi = true)
             }
         }
     }
 
-    fun updateActivePage(
-        newQuad: DocQuad? = null,
-        newFilter: ScanFilter? = null,
-        newWatermark: String? = null,
-        newSignaturePath: String? = null
-    ) {
-        val idx = activeIndex.coerceIn(0, pages.lastIndex)
-        val cur = pages.getOrNull(idx) ?: return
-        val q = newQuad ?: cur.quad
-        val f = newFilter ?: cur.filter
-        val wm = newWatermark ?: cur.watermark
-        val sig = newSignaturePath ?: cur.signaturePath
-
+    fun updateActivePage(transform: (ScannedPage) -> ScannedPage, label: String) {
+        val idx = activeIndex
+        val page = pages.getOrNull(idx) ?: return
+        if (isProcessing) return
+        val updated = transform(page)
         isProcessing = true
-        processingLabel = "正在重新渲染高清扫描件…"
+        processingLabel = label
         scope.launch {
-            val rendered = renderPageToCache(cur.id, cur.sourceUri, q, f, wm, sig)
-            if (rendered != null) {
-                File(cur.renderedPath).delete()
-                pages[idx] = cur.copy(
-                    quad = q,
-                    filter = f,
-                    watermark = wm,
-                    signaturePath = sig,
-                    renderedPath = rendered,
-                    renderVersion = cur.renderVersion + 1
-                )
+            try {
+                val outFile = File(updated.renderedPath)
+                val ok = withContext(Dispatchers.IO) {
+                    renderPageToDisk(
+                        sourceUri = updated.sourceUri,
+                        quad = updated.quad,
+                        filter = updated.filter,
+                        watermark = updated.watermark,
+                        signaturePath = updated.signaturePath,
+                        outFile = outFile
+                    )
+                }
+                if (ok && idx < pages.size) {
+                    pages[idx] = updated.copy(renderVersion = updated.renderVersion + 1)
+                } else {
+                    onToast("渲染失败，请重试")
+                }
+            } finally {
+                isProcessing = false
             }
-            isProcessing = false
-            processingLabel = ""
         }
     }
 
-    val pickImageLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) ingestImage(uri, nextActionMode)
-    }
-
-    val takeDocPictureLauncher = rememberLauncherForActivityResult(
+    val takeDocPhotoLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { ok ->
         val uri = pendingCameraUri
-        if (ok && uri != null) ingestImage(uri, nextActionMode)
+        if (ok && uri != null) {
+            ingestDocumentUris(listOf(uri), autoConvertContract = (nextActionMode == "CONTRACT_CONVERT"))
+        }
+        nextActionMode = "SCAN"
     }
 
-    fun launchDocCamera(mode: String) {
+    val pickDocImagesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(12)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            ingestDocumentUris(uris, autoConvertContract = (nextActionMode == "CONTRACT_CONVERT"))
+        }
+        nextActionMode = "SCAN"
+    }
+
+    fun launchDocCamera(mode: String = "SCAN") {
         nextActionMode = mode
         val dir = File(context.cacheDir, "captures").apply { mkdirs() }
         val file = File(dir, "doc_${System.currentTimeMillis()}.jpg")
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         pendingCameraUri = uri
-        takeDocPictureLauncher.launch(uri)
+        takeDocPhotoLauncher.launch(uri)
     }
 
     val cameraPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) launchDocCamera(nextActionMode) else onToast("需要相机权限才能拍文档")
+        if (granted) launchDocCamera(nextActionMode) else onToast("需要相机权限才能拍合同")
     }
 
-    fun startCameraWithPerm(mode: String) {
+    fun requestCamera(mode: String = "SCAN") {
         nextActionMode = mode
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             launchDocCamera(mode)
@@ -321,16 +371,16 @@ fun ScannerTabContent(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Minimalist Editorial Header
+        // Minimalist Header with Free Cloud AI status pill
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 14.dp, bottom = 14.dp),
+                .padding(top = 14.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "全能扫描王",
+                    text = "合同扫描王",
                     color = MinimalPalette.Ivory,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -343,24 +393,63 @@ fun ScannerTabContent(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(MinimalPalette.ReadyDot)
+                            .background(if (isProcessing) MinimalPalette.UpdateDot else MinimalPalette.ReadyDot)
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "离线 OCR · PDF 工具箱 · 无广告水印",
+                        text = if (aiConfig.isConfigured) {
+                            "纯白保红章 · ${aiConfig.provider.displayName}"
+                        } else {
+                            "纯白黑字保红章 · 内容转电子图/PDF"
+                        },
                         color = MinimalPalette.Muted,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
+
+            // Free Cloud AI Config Pill
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { showAiConfigDialog = true },
+                shape = RoundedCornerShape(10.dp),
+                color = MinimalPalette.Surface,
+                border = BorderStroke(
+                    0.8.dp,
+                    if (aiConfig.isConfigured) Color(0x6634D399) else MinimalPalette.Hairline
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (aiConfig.isConfigured) MinimalPalette.ReadyDot else MinimalPalette.Platinum,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (aiConfig.isConfigured) "AI 已连" else "免费 AI",
+                        color = MinimalPalette.Ivory,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
             if (pages.isNotEmpty()) {
+                Spacer(Modifier.width(6.dp))
                 Surface(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
                         .clickable {
-                            pages.forEach { File(it.renderedPath).delete() }
                             pages.clear()
                             activeIndex = 0
                         },
@@ -371,40 +460,20 @@ fun ScannerTabContent(
                     Text(
                         text = "清空",
                         color = MinimalPalette.Muted,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                     )
                 }
             }
         }
 
-        if (isProcessing) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = MinimalPalette.Surface,
-                border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MinimalPalette.Ivory)
-                    Spacer(Modifier.width(10.dp))
-                    Text(processingLabel, color = MinimalPalette.Platinum, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-        }
-
         if (pages.isEmpty()) {
-            // === SCANNER HOME: Editorial Hero Card + 2x2 Quark-Style Offline Toolbox ===
+            // === SCANNER HOME VIEW ===
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .weight(1f)
                     .verticalScroll(rememberScrollState())
                     .padding(bottom = 86.dp)
             ) {
@@ -424,19 +493,19 @@ fun ScannerTabContent(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        DocumentScanMark(modifier = Modifier.size(58.dp))
+                        ScannerMark(modifier = Modifier.size(56.dp))
                         Spacer(Modifier.height(14.dp))
                         Text(
-                            text = "高清扫描 · 一键拉平",
+                            text = "拍合同 · 秒出高清电子件",
                             color = MinimalPalette.Ivory,
                             fontSize = 19.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = (-0.2).sp,
                             maxLines = 1
                         )
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(5.dp))
                         Text(
-                            text = "自动切边去阴影 · 多页连拍生成高清 PDF",
+                            text = "纯白黑字保红章 · 一键识别内容重排全新图/PDF",
                             color = MinimalPalette.Muted,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -455,11 +524,11 @@ fun ScannerTabContent(
                                     containerColor = MinimalPalette.Ivory,
                                     contentColor = MinimalPalette.Ink
                                 ),
-                                onClick = { startCameraWithPerm("SCAN") }
+                                onClick = { requestCamera("SCAN") }
                             ) {
                                 Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("拍文档", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                Text("拍合同/文件", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                             }
                             OutlinedButton(
                                 modifier = Modifier.weight(1f).height(50.dp),
@@ -472,42 +541,40 @@ fun ScannerTabContent(
                                 ),
                                 onClick = {
                                     nextActionMode = "SCAN"
-                                    pickImageLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                    pickDocImagesLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
                                 }
                             ) {
                                 Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("导入图片", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+                                Text("相册导入", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                             }
                         }
                     }
                 }
 
-                Spacer(Modifier.height(16.dp))
-                Text(
-                    text = "全能工具",
-                    color = MinimalPalette.Platinum,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(bottom = 10.dp)
-                )
+                Spacer(Modifier.height(14.dp))
 
+                // 2x2 Practical Daily Tools Grid
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ScannerToolTile(
                         modifier = Modifier.weight(1f),
-                        icon = Icons.Default.TextFields,
-                        title = "提取文字 OCR",
-                        subtitle = "离线中文 · 转 Word",
+                        icon = Icons.Default.Description,
+                        title = "内容转电子合同",
+                        subtitle = "识别改字 → 图/PDF",
                         onClick = {
-                            nextActionMode = "OCR"
-                            pickImageLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            nextActionMode = "CONTRACT_CONVERT"
+                            pickDocImagesLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
                         }
                     )
                     ScannerToolTile(
                         modifier = Modifier.weight(1f),
                         icon = Icons.Default.Badge,
                         title = "证件 1:1 拼图",
-                        subtitle = "正反 A4 · 防盗水印",
+                        subtitle = "A4 防盗水印",
                         onClick = { showIdCardDialog = true }
                     )
                 }
@@ -515,260 +582,432 @@ fun ScannerTabContent(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ScannerToolTile(
                         modifier = Modifier.weight(1f),
-                        icon = Icons.Default.AutoFixHigh,
-                        title = "去红蓝手写",
-                        subtitle = "试卷/笔记还原空白",
-                        onClick = {
-                            nextActionMode = "ERASE_INK"
-                            pickImageLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        }
-                    )
-                    ScannerToolTile(
-                        modifier = Modifier.weight(1f),
                         icon = Icons.Default.PictureAsPdf,
                         title = "PDF 工具箱",
                         subtitle = "转图 · 合并 · 拆分",
                         onClick = { showPdfToolboxDialog = true }
                     )
+                    ScannerToolTile(
+                        modifier = Modifier.weight(1f),
+                        icon = Icons.Default.AutoAwesome,
+                        title = if (aiConfig.isConfigured) "云端 AI 已启用" else "接入免费 AI",
+                        subtitle = if (aiConfig.isConfigured) aiConfig.provider.displayName else "免绑卡 · 精排表格",
+                        onClick = { showAiConfigDialog = true }
+                    )
                 }
             }
         } else {
-            // === ACTIVE MULTI-PAGE DOCUMENT WORKSPACE ===
-            val safeIdx = activeIndex.coerceIn(0, pages.lastIndex)
-            val currentPage = pages[safeIdx]
+            // === ACTIVE CONTRACT / DOCUMENT STUDIO VIEW ===
+            val activePage = pages.getOrNull(activeIndex) ?: pages.first()
 
-            Column(
+            // Main scanned contract preview canvas
+            Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = 82.dp)
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color(0xFF121216))
+                    .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(20.dp)),
+                contentAlignment = Alignment.Center
             ) {
-                // Main scanned page preview
-                Box(
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(File(activePage.renderedPath))
+                        .memoryCacheKey("${activePage.id}_${activePage.renderVersion}")
+                        .diskCacheKey("${activePage.id}_${activePage.renderVersion}")
+                        .crossfade(false)
+                        .build(),
+                    contentDescription = "高清电子件预览",
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(Color(0xFF0E0E11))
-                        .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(20.dp)),
-                    contentAlignment = Alignment.Center
+                        .fillMaxSize()
+                        .padding(8.dp)
+                )
+
+                // Page badge top-left
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp),
+                    shape = RoundedCornerShape(100.dp),
+                    color = Color(0xCC09090B)
                 ) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(File(currentPage.renderedPath))
-                            .memoryCacheKey("${currentPage.id}_${currentPage.renderVersion}")
-                            .build(),
-                        contentDescription = "扫描页预览",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().padding(8.dp)
+                    Text(
+                        text = "第 ${activeIndex + 1} / ${pages.size} 页 · ${activePage.filter.label}",
+                        color = MinimalPalette.Ivory,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
-                    // Subtle page badge at top-left
+                }
+
+                // Delete current page button top-right
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            if (activeIndex < pages.size) {
+                                pages.removeAt(activeIndex)
+                                activeIndex = max(0, min(activeIndex, pages.lastIndex))
+                            }
+                        },
+                    shape = CircleShape,
+                    color = Color(0xCC09090B)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "删除此页",
+                        tint = MinimalPalette.Platinum,
+                        modifier = Modifier.padding(6.dp).size(16.dp)
+                    )
+                }
+
+                // Processing overlay
+                if (isProcessing) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xAA09090B)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = MinimalPalette.Ivory, strokeWidth = 2.dp)
+                            Spacer(Modifier.height(10.dp))
+                            Text(processingLabel, color = MinimalPalette.Ivory, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // Primary Contract Conversion CTA + Secondary Quick Actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Highlighted Primary CTA: Recognize Content -> Re-typeset Brand-New Electronic Image / Vector PDF / Word
+                Surface(
+                    modifier = Modifier
+                        .weight(1.45f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = !isProcessing) {
+                            convertActivePageToElectronicContract(preferCloudAi = true)
+                        },
+                    shape = RoundedCornerShape(12.dp),
+                    color = MinimalPalette.Ivory
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MinimalPalette.Ink, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (aiConfig.isConfigured) "AI 转电子合同" else "识别转电子合同",
+                            color = MinimalPalette.Ink,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                ScannerMiniAction(
+                    modifier = Modifier.weight(0.75f),
+                    icon = Icons.Default.Crop,
+                    label = "切边",
+                    onClick = { showQuadDialog = true }
+                )
+                ScannerMiniAction(
+                    modifier = Modifier.weight(0.75f),
+                    icon = Icons.Default.Draw,
+                    label = "签名",
+                    onClick = { showSignatureDialog = true }
+                )
+                ScannerMiniAction(
+                    modifier = Modifier.weight(0.75f),
+                    icon = Icons.Default.VerifiedUser,
+                    label = "水印",
+                    onClick = { showWatermarkDialog = true }
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Clean 4-mode document enhancement bar (default: 高清电子件)
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                itemsIndexed(ScanFilter.entries) { _, filter ->
+                    val selected = activePage.filter == filter
                     Surface(
-                        color = Color(0xCC09090B),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(100.dp))
+                            .clickable(enabled = !isProcessing) {
+                                if (!selected) {
+                                    updateActivePage(
+                                        transform = { it.copy(filter = filter) },
+                                        label = "正在应用「${filter.label}」…"
+                                    )
+                                }
+                            },
                         shape = RoundedCornerShape(100.dp),
-                        border = BorderStroke(0.6.dp, MinimalPalette.Hairline),
-                        modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
+                        color = if (selected) MinimalPalette.SurfaceAlt else MinimalPalette.Bg,
+                        border = BorderStroke(
+                            if (selected) 1.dp else 0.7.dp,
+                            if (selected) MinimalPalette.Ivory else MinimalPalette.Hairline
+                        )
                     ) {
                         Text(
-                            text = "第 ${safeIdx + 1} / ${pages.size} 页",
-                            color = MinimalPalette.Ivory,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            text = filter.label,
+                            color = if (selected) MinimalPalette.Ivory else MinimalPalette.Muted,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
-                    // Delete page icon at top-right
-                    IconButton(
-                        onClick = {
-                            File(currentPage.renderedPath).delete()
-                            pages.removeAt(safeIdx)
-                            activeIndex = max(0, min(safeIdx, pages.lastIndex))
-                        },
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Multi-page thumbnail filmstrip + Continue Shooting / Import More
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                itemsIndexed(pages, key = { _, p -> p.id }) { idx, p ->
+                    val isCur = idx == activeIndex
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xBB09090B))
+                            .width(46.dp)
+                            .height(60.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .border(
+                                width = if (isCur) 1.6.dp else 0.6.dp,
+                                color = if (isCur) MinimalPalette.Ivory else MinimalPalette.Hairline,
+                                shape = RoundedCornerShape(9.dp)
+                            )
+                            .clickable { activeIndex = idx }
                     ) {
-                        Icon(Icons.Default.Close, contentDescription = "删除此页", tint = MinimalPalette.Ivory, modifier = Modifier.size(16.dp))
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                // 5 Pro Filter Chips
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    itemsIndexed(ScanFilter.entries) { _, filter ->
-                        MinimalChipPill(
-                            label = filter.label,
-                            selected = currentPage.filter == filter,
-                            onClick = {
-                                if (!isProcessing && currentPage.filter != filter) {
-                                    updateActivePage(newFilter = filter)
-                                }
-                            }
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(File(p.renderedPath))
+                                .memoryCacheKey("thumb_${p.id}_${p.renderVersion}")
+                                .build(),
+                            contentDescription = "第${idx + 1}页",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
-
-                Spacer(Modifier.height(10.dp))
-
-                // Compact Edit Action Row: Quad / OCR / Signature / Watermark
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SmallToolPill(Modifier.weight(1f), Icons.Default.Crop, "调四角") { showQuadDialog = true }
-                    SmallToolPill(Modifier.weight(1f), Icons.Default.TextFields, "提文字") { runOcrOnBitmapFile(currentPage.renderedPath) }
-                    SmallToolPill(Modifier.weight(1f), Icons.Default.Draw, "签名") { showSignatureDialog = true }
-                    SmallToolPill(Modifier.weight(1f), Icons.Default.VerifiedUser, "水印") { showWatermarkDialog = true }
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .width(50.dp)
+                            .height(60.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .clickable(enabled = !isProcessing) { requestCamera("SCAN") },
+                        shape = RoundedCornerShape(9.dp),
+                        color = MinimalPalette.SurfaceAlt,
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Default.CameraAlt, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.height(2.dp))
+                            Text("续拍", color = MinimalPalette.Muted, fontSize = 10.sp, maxLines = 1)
+                        }
+                    }
                 }
-
-                Spacer(Modifier.height(10.dp))
-
-                // Multi-page thumbnail strip + Add Page buttons
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    itemsIndexed(pages, key = { _, p -> p.id }) { idx, page ->
-                        val isSel = idx == safeIdx
-                        Box(
-                            modifier = Modifier
-                                .size(width = 48.dp, height = 62.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .border(
-                                    width = if (isSel) 1.8.dp else 0.6.dp,
-                                    color = if (isSel) MinimalPalette.Ivory else MinimalPalette.Hairline,
-                                    shape = RoundedCornerShape(10.dp)
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .width(50.dp)
+                            .height(60.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .clickable(enabled = !isProcessing) {
+                                nextActionMode = "SCAN"
+                                pickDocImagesLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
-                                .clickable { activeIndex = idx }
+                            },
+                        shape = RoundedCornerShape(9.dp),
+                        color = MinimalPalette.SurfaceAlt,
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            AsyncImage(
-                                model = File(page.renderedPath),
-                                contentDescription = "第${idx + 1}页",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                    }
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 48.dp, height = 62.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(MinimalPalette.SurfaceAlt)
-                                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(10.dp))
-                                .clickable { startCameraWithPerm("SCAN") },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(Icons.Default.CameraAlt, contentDescription = "续拍", tint = MinimalPalette.Ivory, modifier = Modifier.size(16.dp))
-                                Text("续拍", color = MinimalPalette.Muted, fontSize = 10.sp)
-                            }
-                        }
-                    }
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 48.dp, height = 62.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(MinimalPalette.SurfaceAlt)
-                                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(10.dp))
-                                .clickable {
-                                    nextActionMode = "SCAN"
-                                    pickImageLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(Icons.Default.Add, contentDescription = "加图", tint = MinimalPalette.Ivory, modifier = Modifier.size(16.dp))
-                                Text("加图", color = MinimalPalette.Muted, fontSize = 10.sp)
-                            }
+                            Icon(Icons.Default.Add, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.height(2.dp))
+                            Text("加图", color = MinimalPalette.Muted, fontSize = 10.sp, maxLines = 1)
                         }
                     }
                 }
+            }
 
-                Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(10.dp))
 
-                // Export Bar: Save Gallery | Export Multi-Page PDF
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
-                        modifier = Modifier.weight(1f).height(48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        enabled = !isProcessing,
-                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
-                        onClick = {
-                            scope.launch {
-                                val savedCount = withContext(Dispatchers.IO) {
-                                    var c = 0
-                                    val ts = System.currentTimeMillis()
-                                    pages.forEachIndexed { i, p ->
-                                        val bmp = BitmapFactory.decodeFile(p.renderedPath) ?: return@forEachIndexed
+            // Primary Export Bar for Original HD Electronic Scan (leaves 76dp clearance for bottom tab dock)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 78.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    enabled = !isProcessing,
+                    shape = RoundedCornerShape(13.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = MinimalPalette.SurfaceAlt,
+                        contentColor = MinimalPalette.Ivory
+                    ),
+                    onClick = {
+                        isProcessing = true
+                        processingLabel = "正在保存原版高清图…"
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                var cnt = 0
+                                val ts = System.currentTimeMillis()
+                                pages.forEachIndexed { idx, p ->
+                                    val bmp = BitmapFactory.decodeFile(p.renderedPath)
+                                    if (bmp != null) {
                                         try {
-                                            if (PdfToolbox.saveBitmapToGallery(context, bmp, "Scan_${ts}_${i + 1}") != null) c++
+                                            if (PdfToolbox.saveBitmapToGallery(context, bmp, "HDContract_${ts}_p${idx + 1}") != null) {
+                                                cnt++
+                                            }
                                         } finally {
                                             bmp.recycle()
                                         }
                                     }
-                                    c
                                 }
-                                onToast(if (savedCount > 0) "已保存 $savedCount 页高清图到相册" else "保存失败")
+                                cnt
+                            }
+                            isProcessing = false
+                            onToast("已保存 $saved 页原版高清电子件到相册")
+                        }
+                    }
+                ) {
+                    Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("存高清图", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+                }
+
+                Button(
+                    modifier = Modifier.weight(1.35f).height(48.dp),
+                    enabled = !isProcessing,
+                    shape = RoundedCornerShape(13.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MinimalPalette.Ivory,
+                        contentColor = MinimalPalette.Ink
+                    ),
+                    onClick = {
+                        isProcessing = true
+                        processingLabel = "正在生成高清电子 PDF…"
+                        scope.launch {
+                            val pdfFile = withContext(Dispatchers.IO) {
+                                val bmps = pages.mapNotNull { BitmapFactory.decodeFile(it.renderedPath) }
+                                try {
+                                    if (bmps.isEmpty()) return@withContext null
+                                    val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                    val out = File(dir, "HDContract_${System.currentTimeMillis()}.pdf")
+                                    PdfToolbox.imagesToPdf(bmps, out)
+                                } finally {
+                                    bmps.forEach { it.recycle() }
+                                }
+                            }
+                            isProcessing = false
+                            if (pdfFile != null) {
+                                PdfToolbox.shareFile(context, pdfFile, "application/pdf", "导出高清 PDF 发微信")
+                            } else {
+                                onToast("PDF 生成失败")
                             }
                         }
-                    ) {
-                        Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("存相册", fontSize = 14.sp, maxLines = 1, softWrap = false)
                     }
-                    Button(
-                        modifier = Modifier.weight(1.4f).height(48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        enabled = !isProcessing,
-                        colors = ButtonDefaults.buttonColors(containerColor = MinimalPalette.Ivory, contentColor = MinimalPalette.Ink),
-                        onClick = {
-                            isProcessing = true
-                            processingLabel = "正在生成 ${pages.size} 页高清 PDF…"
-                            scope.launch {
-                                val pdf = withContext(Dispatchers.IO) {
-                                    val bmps = pages.mapNotNull { BitmapFactory.decodeFile(it.renderedPath) }
-                                    try {
-                                        val out = File(File(context.cacheDir, "exports"), "Scan_${System.currentTimeMillis()}.pdf")
-                                        PdfToolbox.imagesToPdf(bmps, out)
-                                    } finally {
-                                        bmps.forEach { it.recycle() }
-                                    }
-                                }
-                                isProcessing = false
-                                processingLabel = ""
-                                PdfToolbox.shareFile(context, pdf, "application/pdf", "分享高清扫描 PDF")
-                            }
-                        }
-                    ) {
-                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("导出 PDF 发微信", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
-                    }
+                ) {
+                    Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("原版 PDF 发微信", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                 }
             }
         }
     }
 
-    // === MODALS ===
-    val activePage = pages.getOrNull(activeIndex.coerceIn(0, max(0, pages.lastIndex)))
-    if (showQuadDialog && activePage != null) {
-        QuadAdjustDialog(
-            sourceUri = activePage.sourceUri,
-            initialQuad = activePage.quad,
-            engine = engine,
-            onDismiss = { showQuadDialog = false },
-            onConfirm = { newQuad ->
-                showQuadDialog = false
-                updateActivePage(newQuad = newQuad)
-            }
+    // === DIALOGS ===
+    if (showQuadDialog && pages.isNotEmpty()) {
+        val cur = pages.getOrNull(activeIndex)
+        if (cur != null) {
+            QuadAdjustDialog(
+                sourceUri = cur.sourceUri,
+                initialQuad = cur.quad,
+                engine = engine,
+                onDismiss = { showQuadDialog = false },
+                onConfirm = { newQuad ->
+                    showQuadDialog = false
+                    updateActivePage(
+                        transform = { it.copy(quad = newQuad) },
+                        label = "正在重新透视拉平…"
+                    )
+                }
+            )
+        }
+    }
+
+    electronicDraft?.let { draft ->
+        ElectronicContractDialog(
+            initialMarkdown = draft.markdown,
+            sourceEngineLabel = draft.engineLabel,
+            elapsedMs = draft.elapsedMs,
+            aiConfig = aiConfig,
+            onRequestCloudAiReparse = if (pages.isNotEmpty()) {
+                {
+                    electronicDraft = null
+                    convertActivePageToElectronicContract(preferCloudAi = true)
+                }
+            } else {
+                null
+            },
+            onOpenAiSettings = { showAiConfigDialog = true },
+            onDismiss = { electronicDraft = null },
+            onToast = onToast
         )
     }
 
-    if (showSignatureDialog && activePage != null) {
+    if (showAiConfigDialog) {
+        CloudAiConfigDialog(
+            initialConfig = aiConfig,
+            onDismiss = { showAiConfigDialog = false },
+            onSave = { cfg ->
+                aiPrefs.save(cfg)
+                aiConfig = cfg
+                showAiConfigDialog = false
+                onToast(if (cfg.isConfigured) "已启用云端 AI：${cfg.provider.displayName}" else "已切换为本地离线模式")
+            },
+            onToast = onToast
+        )
+    }
+
+    if (showSignatureDialog && pages.isNotEmpty()) {
         SignaturePadDialog(
             onDismiss = { showSignatureDialog = false },
             onConfirmSignature = { sigBmp ->
@@ -776,35 +1015,34 @@ fun ScannerTabContent(
                 scope.launch {
                     val sigPath = withContext(Dispatchers.IO) {
                         val dir = File(context.cacheDir, "scans").apply { mkdirs() }
-                        val f = File(dir, "sig_${System.currentTimeMillis()}.png")
-                        FileOutputStream(f).use { sigBmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                        val file = File(dir, "sig_${System.currentTimeMillis()}.png")
+                        FileOutputStream(file).use { fos ->
+                            sigBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                        }
                         sigBmp.recycle()
-                        f.absolutePath
+                        file.absolutePath
                     }
-                    updateActivePage(newSignaturePath = sigPath)
+                    updateActivePage(
+                        transform = { it.copy(signaturePath = sigPath) },
+                        label = "正在落款盖章…"
+                    )
                 }
             }
         )
     }
 
-    if (showWatermarkDialog && activePage != null) {
+    if (showWatermarkDialog && pages.isNotEmpty()) {
+        val cur = pages.getOrNull(activeIndex)
         WatermarkInputDialog(
-            initialText = activePage.watermark,
+            initialText = cur?.watermark.orEmpty(),
             onDismiss = { showWatermarkDialog = false },
             onConfirm = { wm ->
                 showWatermarkDialog = false
-                updateActivePage(newWatermark = wm)
+                updateActivePage(
+                    transform = { it.copy(watermark = wm) },
+                    label = if (wm.isBlank()) "正在移除水印…" else "正在生成防盗水印…"
+                )
             }
-        )
-    }
-
-    ocrDialogResult?.let { res ->
-        OcrResultDialog(
-            initialText = res.fullText,
-            lineCount = res.lines.size,
-            elapsedMs = res.elapsedMs,
-            onDismiss = { ocrDialogResult = null },
-            onToast = onToast
         )
     }
 
@@ -826,7 +1064,7 @@ fun ScannerTabContent(
 
 @Composable
 private fun ScannerToolTile(
-    modifier: Modifier,
+    modifier: Modifier = Modifier,
     icon: ImageVector,
     title: String,
     subtitle: String,
@@ -841,27 +1079,42 @@ private fun ScannerToolTile(
         border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MinimalPalette.SurfaceAlt)
-                    .border(0.6.dp, MinimalPalette.Hairline, RoundedCornerShape(10.dp)),
-                contentAlignment = Alignment.Center
+            Surface(
+                shape = RoundedCornerShape(11.dp),
+                color = MinimalPalette.SurfaceAlt,
+                border = BorderStroke(0.6.dp, MinimalPalette.Hairline)
             ) {
-                Icon(icon, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(18.dp))
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MinimalPalette.Ivory,
+                    modifier = Modifier.padding(8.dp).size(18.dp)
+                )
             }
-            Spacer(Modifier.height(12.dp))
-            Text(title, color = MinimalPalette.Ivory, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(3.dp))
-            Text(subtitle, color = MinimalPalette.Muted, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = title,
+                color = MinimalPalette.Ivory,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                color = MinimalPalette.Muted,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
 
 @Composable
-private fun SmallToolPill(
-    modifier: Modifier,
+private fun ScannerMiniAction(
+    modifier: Modifier = Modifier,
     icon: ImageVector,
     label: String,
     onClick: () -> Unit
@@ -872,38 +1125,67 @@ private fun SmallToolPill(
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(12.dp),
         color = MinimalPalette.Surface,
-        border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+        border = BorderStroke(0.7.dp, MinimalPalette.Hairline)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(icon, contentDescription = null, tint = MinimalPalette.Platinum, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(label, color = MinimalPalette.Ivory, fontSize = 12.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            Icon(icon, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(3.dp))
+            Text(
+                text = label,
+                color = MinimalPalette.Platinum,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
 
+/**
+ * Minimalist geometric document scan mark echoing the app's precision viewfinder aesthetic.
+ */
 @Composable
-private fun DocumentScanMark(modifier: Modifier = Modifier) {
+private fun ScannerMark(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val sw = w * 0.042f
-        val silver = Color(0xFFE4E4E7)
-        // Minimalist document sheet outline + laser scan line
+        val pad = w * 0.14f
+        val stroke = w * 0.048f
+        val ivory = Color(0xFFF4F4F5)
+        val subtle = Color(0x66F4F4F5)
+
         drawRoundRect(
-            color = silver,
-            topLeft = Offset(w * 0.22f, h * 0.14f),
-            size = Size(w * 0.56f, h * 0.72f),
-            cornerRadius = CornerRadius(w * 0.08f, w * 0.08f),
-            style = Stroke(width = sw)
+            color = subtle,
+            topLeft = Offset(pad, pad * 0.85f),
+            size = Size(w - pad * 2, h - pad * 1.7f),
+            cornerRadius = CornerRadius(w * 0.12f, w * 0.12f),
+            style = Stroke(width = stroke * 0.8f)
         )
-        drawLine(Color(0x66FFFFFF), Offset(w * 0.34f, h * 0.34f), Offset(w * 0.66f, h * 0.34f), sw * 0.85f, StrokeCap.Round)
-        drawLine(Color(0x66FFFFFF), Offset(w * 0.34f, h * 0.48f), Offset(w * 0.58f, h * 0.48f), sw * 0.85f, StrokeCap.Round)
-        // Crisp luminous scan laser bar
-        drawLine(MinimalPalette.Ivory, Offset(w * 0.12f, h * 0.64f), Offset(w * 0.88f, h * 0.64f), sw * 1.15f, StrokeCap.Round)
+        drawLine(
+            color = ivory,
+            start = Offset(pad * 0.55f, h * 0.52f),
+            end = Offset(w - pad * 0.55f, h * 0.52f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = subtle,
+            start = Offset(w * 0.30f, h * 0.33f),
+            end = Offset(w * 0.70f, h * 0.33f),
+            strokeWidth = stroke * 0.75f,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = subtle,
+            start = Offset(w * 0.30f, h * 0.70f),
+            end = Offset(w * 0.58f, h * 0.70f),
+            strokeWidth = stroke * 0.75f,
+            cap = StrokeCap.Round
+        )
     }
 }

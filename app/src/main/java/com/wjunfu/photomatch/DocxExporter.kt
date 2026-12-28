@@ -7,37 +7,95 @@ import java.util.zip.ZipOutputStream
 
 /**
  * Zero-dependency OpenXML Word (.docx) generator.
- * Produces a valid .docx archive readable natively by Microsoft Word, WPS Office,
- * WeChat, and DingTalk without bundling a 25MB Apache POI library.
+ * Produces a valid .docx archive with centered titles, bold section headings,
+ * and bordered OpenXML `<w:tbl>` tables readable natively by Microsoft Word,
+ * WPS Office, WeChat, and DingTalk without bundling a 25MB Apache POI library.
  */
 object DocxExporter {
 
     fun exportTextToDocx(title: String, bodyText: String, outFile: File): File {
+        val md = if (title.isNotBlank()) "# $title\n\n$bodyText" else bodyText
+        return exportMarkdownToDocx(md, outFile)
+    }
+
+    fun exportMarkdownToDocx(markdown: String, outFile: File): File {
         outFile.parentFile?.mkdirs()
         ZipOutputStream(FileOutputStream(outFile)).use { zip ->
             writeEntry(zip, "[Content_Types].xml", CONTENT_TYPES_XML)
             writeEntry(zip, "_rels/.rels", ROOT_RELS_XML)
-            writeEntry(zip, "word/document.xml", buildDocumentXml(title, bodyText))
+            writeEntry(zip, "word/document.xml", buildMarkdownDocumentXml(markdown))
         }
         return outFile
     }
 
     fun buildDocumentXml(title: String, bodyText: String): String {
+        val md = if (title.isNotBlank()) "# $title\n\n$bodyText" else bodyText
+        return buildMarkdownDocumentXml(md)
+    }
+
+    fun buildMarkdownDocumentXml(markdown: String): String {
+        val blocks = ContractRenderer.parseContractBlocks(markdown)
         val sb = StringBuilder()
         sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
         sb.append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>""")
 
-        if (title.isNotBlank()) {
-            sb.append("""<w:p><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t xml:space="preserve">""")
-            sb.append(escapeXml(title.trim()))
-            sb.append("""</w:t></w:r></w:p>""")
-        }
+        for (block in blocks) {
+            when (block) {
+                is ContractBlock.Title -> {
+                    sb.append("""<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="240"/></w:pPr>""")
+                    sb.append("""<w:r><w:rPr><w:b/><w:sz w:val="36"/></w:rPr><w:t xml:space="preserve">""")
+                    sb.append(escapeXml(block.text))
+                    sb.append("""</w:t></w:r></w:p>""")
+                }
 
-        val lines = bodyText.replace("\r\n", "\n").split("\n")
-        for (line in lines) {
-            sb.append("""<w:p><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t xml:space="preserve">""")
-            sb.append(escapeXml(line))
-            sb.append("""</w:t></w:r></w:p>""")
+                is ContractBlock.Heading -> {
+                    sb.append("""<w:p><w:pPr><w:spacing w:before="200" w:after="100"/></w:pPr>""")
+                    sb.append("""<w:r><w:rPr><w:b/><w:sz w:val="26"/></w:rPr><w:t xml:space="preserve">""")
+                    sb.append(escapeXml(block.text))
+                    sb.append("""</w:t></w:r></w:p>""")
+                }
+
+                is ContractBlock.Divider -> {
+                    sb.append("""<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="CCCCCC"/></w:pBdr></w:pPr></w:p>""")
+                }
+
+                is ContractBlock.Paragraph -> {
+                    sb.append("""<w:p><w:pPr><w:spacing w:after="100" w:line="320" w:lineRule="auto"/></w:pPr>""")
+                    sb.append("""<w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t xml:space="preserve">""")
+                    sb.append(escapeXml(block.text))
+                    sb.append("""</w:t></w:r></w:p>""")
+                }
+
+                is ContractBlock.Table -> {
+                    sb.append("""<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/>""")
+                    sb.append("""<w:tblBorders>""")
+                    sb.append("""<w:top w:val="single" w:sz="4" w:space="0" w:color="999999"/>""")
+                    sb.append("""<w:left w:val="single" w:sz="4" w:space="0" w:color="999999"/>""")
+                    sb.append("""<w:bottom w:val="single" w:sz="4" w:space="0" w:color="999999"/>""")
+                    sb.append("""<w:right w:val="single" w:sz="4" w:space="0" w:color="999999"/>""")
+                    sb.append("""<w:insideH w:val="single" w:sz="4" w:space="0" w:color="BBBBBB"/>""")
+                    sb.append("""<w:insideV w:val="single" w:sz="4" w:space="0" w:color="BBBBBB"/>""")
+                    sb.append("""</w:tblBorders></w:tblPr>""")
+                    val allRows = listOf(block.headers) + block.rows
+                    allRows.forEachIndexed { rIdx, row ->
+                        sb.append("<w:tr>")
+                        val isHeader = rIdx == 0
+                        for (cell in row) {
+                            sb.append("<w:tc>")
+                            if (isHeader) {
+                                sb.append("""<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="F2F4F8"/></w:tcPr>""")
+                            }
+                            sb.append("<w:p><w:r><w:rPr>")
+                            if (isHeader) sb.append("<w:b/>")
+                            sb.append("""<w:sz w:val="20"/></w:rPr><w:t xml:space="preserve">""")
+                            sb.append(escapeXml(cell))
+                            sb.append("</w:t></w:r></w:p></w:tc>")
+                        }
+                        sb.append("</w:tr>")
+                    }
+                    sb.append("</w:tbl><w:p/>")
+                }
+            }
         }
 
         sb.append("""<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>""")

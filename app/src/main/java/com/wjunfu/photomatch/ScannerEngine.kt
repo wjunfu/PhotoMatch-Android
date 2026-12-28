@@ -9,13 +9,13 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 enum class ScanFilter(val label: String) {
-    MAGIC_DESHADOW("去阴影"),
-    CRISP_COLOR("锐利彩色"),
+    HD_CONTRACT("高清电子件"),
     BW_PRINT("黑白打印"),
-    ERASE_COLOR_INK("去红蓝手写"),
+    ERASE_COLOR_INK("去红章手写"),
     ORIGINAL("原图")
 }
 
@@ -26,10 +26,10 @@ data class Point2F(val x: Float, val y: Float)
  * top-left, top-right, bottom-right, bottom-left.
  */
 data class DocQuad(
-    val tl: Point2F = Point2F(0.06f, 0.06f),
-    val tr: Point2F = Point2F(0.94f, 0.06f),
-    val br: Point2F = Point2F(0.94f, 0.94f),
-    val bl: Point2F = Point2F(0.06f, 0.94f)
+    val tl: Point2F = Point2F(0.05f, 0.05f),
+    val tr: Point2F = Point2F(0.95f, 0.05f),
+    val br: Point2F = Point2F(0.95f, 0.95f),
+    val bl: Point2F = Point2F(0.05f, 0.95f)
 ) {
     fun clamped(): DocQuad = DocQuad(
         tl = Point2F(tl.x.coerceIn(0f, 1f), tl.y.coerceIn(0f, 1f)),
@@ -39,7 +39,6 @@ data class DocQuad(
     )
 
     fun area(): Float {
-        // Shoelace formula in normalized [0..1] square
         val pts = arrayOf(tl, tr, br, bl)
         var s = 0f
         for (i in 0 until 4) {
@@ -75,18 +74,15 @@ data class DocQuad(
 
 /**
  * Pure-Kotlin + Skia native document image processing engine:
- * - Automatic 4-corner document edge detection (bright-paper + Sobel gradient + extreme corner fit)
+ * - Automatic 4-corner document edge detection (Otsu bright-paper segmentation + tight inset trim)
  * - Hardware/Skia perspective homography warp (`Matrix.setPolyToPoly`)
- * - 5 professional scan enhancement filters (Flat-field shadow removal, crisp color, laser B&W,
- *   and chromatic red/blue/highlighter handwriting erasure)
+ * - Scanner-grade `HD_CONTRACT` filter: local illumination removal + non-linear laser-black small-text
+ *   darkening + vivid crimson red-seal preservation + natural embedded product-photo protection + USM sharpen
+ * - `ERASE_COLOR_INK`: strips red seals and blue/red handwriting cleanly (also powers Pre-OCR de-sealing)
  * - Transparent handwritten signature compositing
  */
 object ScannerEngine {
 
-    /**
-     * Automatically detects the 4 corners of a paper document in a photo.
-     * Falls back cleanly to a subtle inset quad if background contrast is ambiguous.
-     */
     fun detectDocumentQuad(src: Bitmap): DocQuad {
         val maxSide = 224
         val scale = maxSide.toFloat() / max(1, max(src.width, src.height)).toFloat()
@@ -103,10 +99,7 @@ object ScannerEngine {
     }
 
     /**
-     * Pure-pixel document quad detector (JVM unit-testable!).
-     * Combines Otsu luminance segmentation for bright paper on darker desk with
-     * Sobel edge fallback, extracting the largest connected foreground paper region
-     * and fitting its 4 extreme corners (min/max x+y and x-y).
+     * Pure-pixel document quad detector (100% JVM unit-testable).
      */
     fun detectDocumentQuadFromPixels(argb: IntArray, w: Int, h: Int): DocQuad {
         if (w < 16 || h < 16 || argb.size < w * h) return DocQuad()
@@ -122,7 +115,6 @@ object ScannerEngine {
             hist[y]++
         }
 
-        // Compute Otsu threshold between bright document paper and darker desk/background
         val total = w * h
         var sumAll = 0.0
         for (t in 0..255) sumAll += t * hist[t]
@@ -146,7 +138,6 @@ object ScannerEngine {
             }
         }
 
-        // Check whether border average is darker than center (classic paper-on-desk)
         var borderSum = 0L
         var borderCount = 0
         for (x in 0 until w) {
@@ -166,13 +157,12 @@ object ScannerEngine {
             mask[i] = if (paperIsBright) luma[i] >= thresh else luma[i] <= thresh
         }
 
-        // Find largest connected component via BFS
         val visited = BooleanArray(w * h)
         val queue = IntArray(w * h)
         var bestComp: IntArray? = null
         var bestSize = 0
         val minArea = (w * h * 0.12f).toInt()
-        val maxArea = (w * h * 0.94f).toInt()
+        val maxArea = (w * h * 0.95f).toInt()
 
         for (start in 0 until w * h) {
             if (!mask[start] || visited[start]) continue
@@ -221,7 +211,7 @@ object ScannerEngine {
             bl = Point2F((blIdx % w) * invW, (blIdx / w) * invH)
         ).clamped()
 
-        return if (candidate.isConvex() && candidate.area() in 0.14f..0.95f) {
+        return if (candidate.isConvex() && candidate.area() in 0.14f..0.96f) {
             candidate
         } else {
             DocQuad()
@@ -232,7 +222,7 @@ object ScannerEngine {
      * Perspective homography correction (flattens skewed document into a crisp rectangle)
      * using Skia's native `Matrix.setPolyToPoly`.
      */
-    fun perspectiveWarp(src: Bitmap, quad: DocQuad, maxEdge: Int = 2048): Bitmap {
+    fun perspectiveWarp(src: Bitmap, quad: DocQuad, maxEdge: Int = 2200): Bitmap {
         val q = quad.clamped()
         val sw = src.width.toFloat()
         val sh = src.height.toFloat()
@@ -272,7 +262,7 @@ object ScannerEngine {
     }
 
     /**
-     * Applies one of 5 professional scanner enhancement filters.
+     * Applies one of 4 practical document enhancement modes.
      */
     fun applyScanFilter(src: Bitmap, filter: ScanFilter): Bitmap {
         if (filter == ScanFilter.ORIGINAL) {
@@ -289,20 +279,29 @@ object ScannerEngine {
     }
 
     /**
-     * Pure-pixel scanner filter implementation (100% JVM unit-testable!):
-     * - `MAGIC_DESHADOW`: Estimates smooth local illumination background via fast separable
-     *   morphological/box envelope and normalizes `255 * px / bg` + contrast stretch (kills desk shadows!)
-     * - `CRISP_COLOR`: Mild illumination lift + white-paper boost + vivid saturation for stamps/seals
-     * - `BW_PRINT`: Background-normalized adaptive soft thresholding for laser-print clarity
-     * - `ERASE_COLOR_INK`: Lifts paper to clean white and erases red/blue/green/highlighter handwritten
-     *   notes (chromatic ink mask + 1px halo dilation) while keeping neutral black printed text sharp!
+     * Prepares a hidden de-sealed high-contrast bitmap specifically for OCR so red company seals
+     * stamped directly over contract parties/numbers never break text recognition.
+     */
+    fun prepareForOcr(src: Bitmap): Bitmap {
+        return applyScanFilter(src, ScanFilter.ERASE_COLOR_INK)
+    }
+
+    /**
+     * Pure-pixel document filter implementation (100% JVM unit-testable):
+     * - `HD_CONTRACT`: Scanner-grade electronic contract enhancer!
+     *   1) Morphological flat-field paper illumination removal (kills shadows & yellowing while preserving bold black headers)
+     *   2) High white-point (242) + strong non-linear gamma (2.75) pulls faint 9pt printed text to crisp jet-black
+     *      without erasing thin table borders
+     *   3) Continuous hue-preserving blend keeps crimson red company seals vivid red & embedded product photos natural color
+     *   4) 3x3 Unsharp Mask sharpens small Chinese stroke edges to flatbed-scanner clarity
+     * - `BW_PRINT`: Adaptive laser-print B&W
+     * - `ERASE_COLOR_INK`: Strips red company seals & blue/red handwriting cleanly while darkening black printed ink
      */
     fun applyScanFilterPixels(src: IntArray, w: Int, h: Int, filter: ScanFilter): IntArray {
         val n = w * h
         if (n == 0 || filter == ScanFilter.ORIGINAL) return src.copyOf()
 
-        // Step 1: Fast downscaled local bright-paper illumination map (eliminates uneven shadows!)
-        // Morphological max-dilation before smoothing ensures bold titles/logos/QR codes never wash out.
+        // Step 1: Fast downscaled local bright-paper illumination map with morphological closing
         val ds = max(1, min(w, h) / 48)
         val sw = max(4, (w + ds - 1) / ds)
         val sh = max(4, (h + ds - 1) / ds)
@@ -310,7 +309,6 @@ object ScannerEngine {
         val bgG = FloatArray(sw * sh)
         val bgB = FloatArray(sw * sh)
 
-        // Take local bright maximum per block to track paper color while ignoring dark ink
         for (by in 0 until sh) {
             val y0 = by * ds
             val y1 = min(h, y0 + ds)
@@ -340,7 +338,6 @@ object ScannerEngine {
                 bgB[idx] = maxB.toFloat()
             }
         }
-        // Morphological closing (max-dilate radius 4 + smooth blur radius 4 on ~48px grid)
         dilateMaxSeparable(bgR, sw, sh, radius = 4)
         dilateMaxSeparable(bgG, sw, sh, radius = 4)
         dilateMaxSeparable(bgB, sw, sh, radius = 4)
@@ -350,38 +347,7 @@ object ScannerEngine {
 
         val out = IntArray(n)
         when (filter) {
-            ScanFilter.MAGIC_DESHADOW -> {
-                for (y in 0 until h) {
-                    val row = y * w
-                    val fy = (y.toFloat() / ds).coerceIn(0f, (sh - 1).toFloat())
-                    val y0 = fy.toInt()
-                    val y1 = min(sh - 1, y0 + 1)
-                    val ty = fy - y0
-                    for (x in 0 until w) {
-                        val fx = (x.toFloat() / ds).coerceIn(0f, (sw - 1).toFloat())
-                        val x0 = fx.toInt()
-                        val x1 = min(sw - 1, x0 + 1)
-                        val tx = fx - x0
-
-                        val br = bilerp(bgR, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
-                        val bg = bilerp(bgG, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
-                        val bb = bilerp(bgB, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
-
-                        val px = src[row + x]
-                        val nr = ((px ushr 16) and 0xFF) * 255f / br
-                        val ng = ((px ushr 8) and 0xFF) * 255f / bg
-                        val nb = (px and 0xFF) * 255f / bb
-
-                        // Contrast S-stretch: crush near-white paper >= 224 to pure 255, deepen ink
-                        val r = stretchPaperChannel(nr, low = 18f, high = 228f)
-                        val g = stretchPaperChannel(ng, low = 18f, high = 228f)
-                        val b = stretchPaperChannel(nb, low = 18f, high = 228f)
-                        out[row + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                    }
-                }
-            }
-
-            ScanFilter.CRISP_COLOR -> {
+            ScanFilter.HD_CONTRACT -> {
                 for (y in 0 until h) {
                     val row = y * w
                     val fy = (y.toFloat() / ds).coerceIn(0f, (sh - 1).toFloat())
@@ -389,24 +355,64 @@ object ScannerEngine {
                     for (x in 0 until w) {
                         val fx = (x.toFloat() / ds).coerceIn(0f, (sw - 1).toFloat())
                         val x0 = fx.toInt(); val x1 = min(sw - 1, x0 + 1); val tx = fx - x0
+
                         val br = bilerp(bgR, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
                         val bg = bilerp(bgG, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
                         val bb = bilerp(bgB, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
 
                         val px = src[row + x]
-                        val r0 = ((px ushr 16) and 0xFF) * 255f / br
-                        val g0 = ((px ushr 8) and 0xFF) * 255f / bg
-                        val b0 = (px and 0xFF) * 255f / bb
+                        val nr = (((px ushr 16) and 0xFF) * 255f / br).coerceIn(0f, 255f)
+                        val ng = (((px ushr 8) and 0xFF) * 255f / bg).coerceIn(0f, 255f)
+                        val nb = ((px and 0xFF) * 255f / bb).coerceIn(0f, 255f)
 
-                        // Mild saturation boost for seals/charts + clean white paper
-                        val avg = (r0 + g0 + b0) / 3f
-                        val satBoost = 1.22f
-                        val r = stretchPaperChannel(avg + (r0 - avg) * satBoost, low = 10f, high = 236f)
-                        val g = stretchPaperChannel(avg + (g0 - avg) * satBoost, low = 10f, high = 236f)
-                        val b = stretchPaperChannel(avg + (b0 - avg) * satBoost, low = 10f, high = 236f)
-                        out[row + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        val maxC = max(nr, max(ng, nb))
+                        val minC = min(nr, min(ng, nb))
+                        val chroma = maxC - minC
+                        val luma = 0.299f * nr + 0.587f * ng + 0.114f * nb
+
+                        // Pure spotless paper white for low-chroma background >= 238
+                        if (luma >= 238f && chroma < 14f) {
+                            out[row + x] = 0xFFFFFFFF.toInt()
+                            continue
+                        }
+
+                        // Non-linear laser-black ink darkening curve for small printed text & table lines
+                        val t = ((luma - 34f) / (242f - 34f)).coerceIn(0f, 1f)
+                        val darkLuma = t.toDouble().pow(2.75).toFloat() * 255f
+
+                        // Smooth hue-preserving color weight (0 = pure neutral text, 1 = vivid seal or product photo)
+                        val colorW = ((chroma - 14f) / 26f).coerceIn(0f, 1f)
+                        if (colorW <= 0.01f) {
+                            val v = darkLuma.roundToInt().coerceIn(0, 255)
+                            out[row + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                        } else {
+                            // Detect true crimson/pink company seal (R >> G & R >> B, with G close to B — NOT warm brown wood!)
+                            val isRedSeal = (nr - ng >= 12f) && (nr - nb >= 12f) && (abs(ng - nb) <= 22f)
+                            val cr: Float
+                            val cg: Float
+                            val cb: Float
+                            if (isRedSeal) {
+                                val sealAmt = ((nr - min(ng, nb)) / 48f).coerceIn(0f, 1f)
+                                cr = (nr * (1f - 0.10f * sealAmt)).coerceIn(0f, 255f)
+                                cg = (ng * (1f - 0.62f * sealAmt)).coerceIn(0f, 255f)
+                                cb = (nb * (1f - 0.62f * sealAmt)).coerceIn(0f, 255f)
+                            } else {
+                                // Embedded product photo / chart / blue signature: preserve natural color with clean contrast
+                                val avg = (nr + ng + nb) / 3f
+                                val sat = 1.18f
+                                cr = ((avg + (nr - avg) * sat - 128f) * 1.12f + 125f).coerceIn(0f, 255f)
+                                cg = ((avg + (ng - avg) * sat - 128f) * 1.12f + 125f).coerceIn(0f, 255f)
+                                cb = ((avg + (nb - avg) * sat - 128f) * 1.12f + 125f).coerceIn(0f, 255f)
+                            }
+                            val fr = (darkLuma + (cr - darkLuma) * colorW).roundToInt().coerceIn(0, 255)
+                            val fg = (darkLuma + (cg - darkLuma) * colorW).roundToInt().coerceIn(0, 255)
+                            val fb = (darkLuma + (cb - darkLuma) * colorW).roundToInt().coerceIn(0, 255)
+                            out[row + x] = (0xFF shl 24) or (fr shl 16) or (fg shl 8) or fb
+                        }
                     }
                 }
+                // Subtle 3x3 Unsharp Mask so 9pt contract strokes look laser-printed crisp
+                return applyUnsharpMask3x3(out, w, h, amount = 0.45f)
             }
 
             ScanFilter.BW_PRINT -> {
@@ -429,15 +435,13 @@ object ScannerEngine {
                         val luma = 0.299f * r + 0.587f * g + 0.114f * b
                         val norm = (luma * 255f / bgLuma).coerceIn(0f, 255f)
 
-                        // Soft anti-aliased laser-print ramp between 145 (pure black) and 205 (pure white)
-                        val bw = ((norm - 142f) / (206f - 142f) * 255f).roundToInt().coerceIn(0, 255)
+                        val bw = ((norm - 150f) / (215f - 150f) * 255f).roundToInt().coerceIn(0, 255)
                         out[row + x] = (0xFF shl 24) or (bw shl 16) or (bw shl 8) or bw
                     }
                 }
             }
 
             ScanFilter.ERASE_COLOR_INK -> {
-                // First lift illumination, then build chromatic ink mask (blue/red/green/purple pen & highlighter)
                 val lifted = IntArray(n)
                 val inkMask = BooleanArray(n)
                 for (y in 0 until h) {
@@ -452,9 +456,9 @@ object ScannerEngine {
                         val bb = bilerp(bgB, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
 
                         val px = src[row + x]
-                        val r = stretchPaperChannel(((px ushr 16) and 0xFF) * 255f / br, low = 12f, high = 232f)
-                        val g = stretchPaperChannel(((px ushr 8) and 0xFF) * 255f / bg, low = 12f, high = 232f)
-                        val b = stretchPaperChannel((px and 0xFF) * 255f / bb, low = 12f, high = 232f)
+                        val r = stretchPaperChannel(((px ushr 16) and 0xFF) * 255f / br, low = 12f, high = 236f)
+                        val g = stretchPaperChannel(((px ushr 8) and 0xFF) * 255f / bg, low = 12f, high = 236f)
+                        val b = stretchPaperChannel((px and 0xFF) * 255f / bb, low = 12f, high = 236f)
                         val idx = row + x
                         lifted[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
 
@@ -462,13 +466,13 @@ object ScannerEngine {
                         val minC = min(r, min(g, b))
                         val chroma = maxC - minC
                         val sat = if (maxC > 0) chroma.toFloat() / maxC.toFloat() else 0f
-                        // Chromatic handwriting/marks (blue/red/green/orange pen or highlighter) vs neutral black print
-                        if (chroma >= 26 && sat >= 0.17f) {
+                        // Erase chromatic red seals & colored pen handwriting while keeping dark neutral text
+                        val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                        if (chroma >= 24 && sat >= 0.15f && luma > 68f) {
                             inkMask[idx] = true
                         }
                     }
                 }
-                // Dilate ink mask by 1px to remove colored pen anti-aliasing fringes cleanly
                 for (y in 0 until h) {
                     val row = y * w
                     for (x in 0 until w) {
@@ -481,13 +485,13 @@ object ScannerEngine {
                         if (isInk) {
                             out[idx] = 0xFFFFFFFF.toInt()
                         } else {
-                            // Keep neutral dark print crisp grayscale
                             val px = lifted[idx]
                             val r = (px ushr 16) and 0xFF
                             val g = (px ushr 8) and 0xFF
                             val b = px and 0xFF
-                            val luma = (0.299f * r + 0.587f * g + 0.114f * b)
-                            val clean = stretchPaperChannel(luma, low = 24f, high = 216f)
+                            val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                            val t = ((luma - 28f) / (232f - 28f)).coerceIn(0f, 1f)
+                            val clean = (t.toDouble().pow(2.4).toFloat() * 255f).roundToInt().coerceIn(0, 255)
                             out[idx] = (0xFF shl 24) or (clean shl 16) or (clean shl 8) or clean
                         }
                     }
@@ -495,6 +499,42 @@ object ScannerEngine {
             }
 
             ScanFilter.ORIGINAL -> Unit
+        }
+        return out
+    }
+
+    private fun applyUnsharpMask3x3(src: IntArray, w: Int, h: Int, amount: Float): IntArray {
+        val out = IntArray(src.size)
+        for (y in 0 until h) {
+            val ym = max(0, y - 1) * w
+            val y0 = y * w
+            val yp = min(h - 1, y + 1) * w
+            for (x in 0 until w) {
+                val xm = max(0, x - 1)
+                val xp = min(w - 1, x + 1)
+                val p00 = src[ym + xm]; val p01 = src[ym + x]; val p02 = src[ym + xp]
+                val p10 = src[y0 + xm]; val c = src[y0 + x]; val p12 = src[y0 + xp]
+                val p20 = src[yp + xm]; val p21 = src[yp + x]; val p22 = src[yp + xp]
+
+                val cr = (c ushr 16) and 0xFF
+                val cg = (c ushr 8) and 0xFF
+                val cb = c and 0xFF
+
+                val br = (((p00 ushr 16) and 0xFF) + ((p01 ushr 16) and 0xFF) + ((p02 ushr 16) and 0xFF) +
+                    ((p10 ushr 16) and 0xFF) + cr + ((p12 ushr 16) and 0xFF) +
+                    ((p20 ushr 16) and 0xFF) + ((p21 ushr 16) and 0xFF) + ((p22 ushr 16) and 0xFF)) / 9f
+                val bg = (((p00 ushr 8) and 0xFF) + ((p01 ushr 8) and 0xFF) + ((p02 ushr 8) and 0xFF) +
+                    ((p10 ushr 8) and 0xFF) + cg + ((p12 ushr 8) and 0xFF) +
+                    ((p20 ushr 8) and 0xFF) + ((p21 ushr 8) and 0xFF) + ((p22 ushr 8) and 0xFF)) / 9f
+                val bb = ((p00 and 0xFF) + (p01 and 0xFF) + (p02 and 0xFF) +
+                    (p10 and 0xFF) + cb + (p12 and 0xFF) +
+                    (p20 and 0xFF) + (p21 and 0xFF) + (p22 and 0xFF)) / 9f
+
+                val nr = (cr + amount * (cr - br)).roundToInt().coerceIn(0, 255)
+                val ng = (cg + amount * (cg - bg)).roundToInt().coerceIn(0, 255)
+                val nb = (cb + amount * (cb - bb)).roundToInt().coerceIn(0, 255)
+                out[y0 + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
         }
         return out
     }
@@ -571,7 +611,6 @@ object ScannerEngine {
 
     private fun boxBlurSeparable(data: FloatArray, w: Int, h: Int, radius: Int) {
         val tmp = FloatArray(data.size)
-        // Horizontal pass
         for (y in 0 until h) {
             val row = y * w
             for (x in 0 until w) {
@@ -586,7 +625,6 @@ object ScannerEngine {
                 tmp[row + x] = sum / max(1, cnt)
             }
         }
-        // Vertical pass
         for (x in 0 until w) {
             for (y in 0 until h) {
                 var sum = 0f

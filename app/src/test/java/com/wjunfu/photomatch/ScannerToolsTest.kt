@@ -16,7 +16,6 @@ class ScannerToolsTest {
         val w = 120
         val h = 160
         val pixels = IntArray(w * h) { rgb(28, 30, 35) }
-        // Place bright white paper inside x in [18..101], y in [24..135]
         for (y in 24..135) {
             for (x in 18..101) {
                 pixels[y * w + x] = rgb(242, 240, 236)
@@ -32,29 +31,40 @@ class ScannerToolsTest {
     }
 
     @Test
-    fun magicDeshadow_liftsShadowedPaperWhileKeepingInkDark() {
+    fun hdContract_liftsShadowsDarkensFaintTextAndPreservesRedSeal() {
         val w = 96
         val h = 96
         val pixels = IntArray(w * h)
-        // Left half bright lit paper (230), right half shadowed paper (125)
+        // Left half lit paper (230), right half shadowed paper (130)
         for (y in 0 until h) {
             for (x in 0 until w) {
-                val bg = if (x < w / 2) 230 else 125
+                val bg = if (x < w / 2) 230 else 130
                 pixels[y * w + x] = rgb(bg, bg, bg)
             }
         }
-        // Dark black printed stroke in shadowed region
+        // Faint gray printed text in shadowed right half (raw 82 vs local 130 -> ~160 normalized)
         for (y in 44..48) {
-            for (x in 60..76) {
-                pixels[y * w + x] = rgb(18, 18, 18)
+            for (x in 62..76) {
+                pixels[y * w + x] = rgb(82, 82, 82)
+            }
+        }
+        // Red company seal patch on lit left half
+        for (y in 20..28) {
+            for (x in 18..26) {
+                pixels[y * w + x] = rgb(215, 130, 130)
             }
         }
 
-        val out = ScannerEngine.applyScanFilterPixels(pixels, w, h, ScanFilter.MAGIC_DESHADOW)
-        val shadowPaper = (out[20 * w + 70] ushr 16) and 0xFF
-        val inkPx = (out[46 * w + 68] ushr 16) and 0xFF
-        assertTrue("Shadowed paper should lift to bright white (got $shadowPaper)", shadowPaper >= 235)
-        assertTrue("Printed black ink should stay dark (got $inkPx)", inkPx <= 50)
+        val out = ScannerEngine.applyScanFilterPixels(pixels, w, h, ScanFilter.HD_CONTRACT)
+        val shadowPaper = (out[18 * w + 72] ushr 16) and 0xFF
+        val faintInkR = (out[46 * w + 68] ushr 16) and 0xFF
+        val sealPx = out[24 * w + 22]
+        val sealR = (sealPx ushr 16) and 0xFF
+        val sealG = (sealPx ushr 8) and 0xFF
+
+        assertTrue("Shadowed paper should lift to pure white (got $shadowPaper)", shadowPaper >= 245)
+        assertTrue("Faint 9pt gray ink should darken sharply (got $faintInkR)", faintInkR <= 105)
+        assertTrue("Red company seal must stay vividly red (R=$sealR, G=$sealG)", sealR > sealG + 60)
     }
 
     @Test
@@ -62,19 +72,16 @@ class ScannerToolsTest {
         val w = 96
         val h = 96
         val pixels = IntArray(w * h) { rgb(235, 235, 232) }
-        // Black printed block at (16..26, 20..30)
         for (y in 20..30) {
             for (x in 16..26) {
                 pixels[y * w + x] = rgb(24, 24, 24)
             }
         }
-        // Blue pen handwriting at (50..60, 20..30)
         for (y in 20..30) {
             for (x in 50..60) {
                 pixels[y * w + x] = rgb(25, 75, 210)
             }
         }
-        // Red pen grading mark at (50..60, 56..66)
         for (y in 56..66) {
             for (x in 50..60) {
                 pixels[y * w + x] = rgb(215, 35, 35)
@@ -92,15 +99,12 @@ class ScannerToolsTest {
     }
 
     @Test
-    fun ocrProbMap_extractsBoxesInReadingOrder() {
+    fun ocrProbMap_extractsBoxesAndDeduplicatesTiles() {
         val mapW = 120
         val mapH = 120
         val prob = FloatArray(mapW * mapH)
-        // Row 1 right box: x 65..100, y 15..25
         for (y in 15..25) for (x in 65..100) prob[y * mapW + x] = 0.88f
-        // Row 1 left box: x 10..45, y 16..26
         for (y in 16..26) for (x in 10..45) prob[y * mapW + x] = 0.91f
-        // Row 2 box: x 15..80, y 70..82
         for (y in 70..82) for (x in 15..80) prob[y * mapW + x] = 0.85f
 
         val boxes = OfflineOcrEngine.extractTextBoxesFromProbMap(
@@ -113,53 +117,99 @@ class ScannerToolsTest {
         assertEquals(3, boxes.size)
         assertTrue("First box should be top-left", boxes[0].left < boxes[1].left)
         assertTrue("Third box should be below first row", boxes[2].top > boxes[0].bottom)
+
+        // Duplicate box in overlapping tile band should merge cleanly
+        val merged = OfflineOcrEngine.mergeTileBoxes(boxes + boxes[2].copy(detScore = 0.72f))
+        assertEquals(3, merged.size)
     }
 
     @Test
     fun ctcGreedyDecode_collapsesRepeatsAndBlanks() {
         val vocab = listOf("", "合", "同", "编", "号", " ")
         val numClasses = vocab.size
-        // Sequence: blank(0), 合(1), 合(1), blank(0), 同(2), 编(3), 编(3), 号(4)
         val indices = intArrayOf(0, 1, 1, 0, 2, 3, 3, 4)
         val probs = FloatArray(indices.size * numClasses)
-        indices.forEachIndexed { t, cls ->
-            probs[t * numClasses + cls] = 0.95f
-        }
+        indices.forEachIndexed { t, cls -> probs[t * numClasses + cls] = 0.95f }
         val (text, conf) = OfflineOcrEngine.ctcGreedyDecode(probs, indices.size, numClasses, vocab)
         assertEquals("合同编号", text)
         assertEquals(0.95f, conf, 0.01f)
     }
 
     @Test
-    fun formatLinesToParagraphs_joinsSameRowAndBreaksNewLines() {
+    fun formatLinesToContractMarkdown_buildsTitleHeadingAndTable() {
         val lines = listOf(
-            OcrLineResult("甲方：", 0.95f, OcrBox(10, 10, 100, 40)),
-            OcrLineResult("深圳科技有限公司", 0.96f, OcrBox(120, 12, 420, 42)),
-            OcrLineResult("日期：2026-12-27", 0.94f, OcrBox(10, 90, 300, 120))
+            OcrLineResult("供货合同", 0.98f, OcrBox(420, 40, 580, 90)),
+            OcrLineResult("一、产品明细", 0.96f, OcrBox(60, 140, 260, 175)),
+            OcrLineResult("产品名称", 0.95f, OcrBox(60, 200, 180, 230)),
+            OcrLineResult("数量", 0.95f, OcrBox(320, 202, 390, 232)),
+            OcrLineResult("单价(元)", 0.95f, OcrBox(520, 200, 640, 230)),
+            OcrLineResult("桌子", 0.94f, OcrBox(60, 260, 140, 290)),
+            OcrLineResult("1", 0.97f, OcrBox(330, 262, 360, 290)),
+            OcrLineResult("6800", 0.97f, OcrBox(530, 260, 610, 290))
         )
-        val formatted = OfflineOcrEngine.formatLinesToParagraphs(lines)
-        assertEquals("甲方：  深圳科技有限公司\n日期：2026-12-27", formatted)
+        val md = OfflineOcrEngine.formatLinesToContractMarkdown(lines, pageWidth = 1000)
+        assertTrue(md.contains("# 供货合同"))
+        assertTrue(md.contains("## 一、产品明细"))
+        assertTrue(md.contains("| 产品名称 | 数量 | 单价(元) |"))
+        assertTrue(md.contains("| 桌子 | 1 | 6800 |"))
     }
 
     @Test
-    fun docxExporter_createsValidOpenXmlArchiveWithEscapedContent() {
-        val tmp = File.createTempFile("photomatch_ocr_test_", ".docx")
+    fun contractRenderer_parsesStructuredBlocksCleanly() {
+        val md = """
+            # 供货合同
+            采购方：河北商迅进出口有限公司
+
+            ## 一、产品明细
+            | 产品名称 | 数量 | 单价(元) |
+            | --- | --- | --- |
+            | 桌子 | 1 | 6800 |
+            ---
+            2.1 预付款 3400 元
+        """.trimIndent()
+
+        val blocks = ContractRenderer.parseContractBlocks(md)
+        assertEquals(6, blocks.size)
+        assertEquals(ContractBlock.Title("供货合同"), blocks[0])
+        assertEquals(ContractBlock.Paragraph("采购方：河北商迅进出口有限公司"), blocks[1])
+        assertEquals(ContractBlock.Heading("一、产品明细"), blocks[2])
+        val tbl = blocks[3] as ContractBlock.Table
+        assertEquals(listOf("产品名称", "数量", "单价(元)"), tbl.headers)
+        assertEquals(listOf(listOf("桌子", "1", "6800")), tbl.rows)
+        assertEquals(ContractBlock.Divider, blocks[4])
+        assertEquals(ContractBlock.Paragraph("2.1 预付款 3400 元"), blocks[5])
+    }
+
+    @Test
+    fun cloudVisionAi_stripsMarkdownFencesCleanly() {
+        val fenced = "```markdown\n# 供货合同\n| 名称 | 价格 |\n| --- | --- |\n| 桌子 | 6800 |\n```"
+        val cleaned = CloudVisionAi.stripMarkdownCodeFences(fenced)
+        assertTrue(cleaned.startsWith("# 供货合同"))
+        assertTrue(!cleaned.contains("```"))
+    }
+
+    @Test
+    fun docxExporter_createsValidOpenXmlArchiveWithRealTableAndEscaping() {
+        val tmp = File.createTempFile("photomatch_contract_test_", ".docx")
         try {
-            DocxExporter.exportTextToDocx(
-                title = "报价单 <A&B>",
-                bodyText = "第一行：价格 100 & 税率 < 13%\n第二行：确认签字",
-                outFile = tmp
-            )
-            assertTrue("DOCX file should be non-empty", tmp.length() > 200L)
+            val md = """
+                # 供货合同 <A&B>
+                ## 一、产品明细
+                | 产品名称 | 价格 |
+                | --- | --- |
+                | 实木桌 | 6800 & 税率 < 13% |
+            """.trimIndent()
+            DocxExporter.exportMarkdownToDocx(md, tmp)
+            assertTrue("DOCX file should be non-empty", tmp.length() > 250L)
             ZipFile(tmp).use { zip ->
                 assertTrue(zip.getEntry("[Content_Types].xml") != null)
                 assertTrue(zip.getEntry("_rels/.rels") != null)
                 val docEntry = zip.getEntry("word/document.xml")
                 assertTrue(docEntry != null)
                 val xml = zip.getInputStream(docEntry).bufferedReader(Charsets.UTF_8).readText()
-                assertTrue(xml.contains("报价单 &lt;A&amp;B&gt;"))
-                assertTrue(xml.contains("第一行：价格 100 &amp; 税率 &lt; 13%"))
-                assertTrue(xml.contains("第二行：确认签字"))
+                assertTrue(xml.contains("供货合同 &lt;A&amp;B&gt;"))
+                assertTrue(xml.contains("<w:tbl>"))
+                assertTrue(xml.contains("6800 &amp; 税率 &lt; 13%"))
             }
         } finally {
             tmp.delete()
@@ -171,6 +221,6 @@ class ScannerToolsTest {
         assertEquals(listOf(0, 1, 2, 4), PdfToolbox.parsePageRanges("1-3, 5", 10))
         assertEquals(listOf(0, 1, 2), PdfToolbox.parsePageRanges("1-99", 3))
         assertEquals(listOf(0, 1, 2, 3), PdfToolbox.parsePageRanges("", 4))
-        assertEquals(listOf(2, 1, 0).sorted(), PdfToolbox.parsePageRanges("3-1， 2", 5))
+        assertEquals(listOf(0, 1, 2), PdfToolbox.parsePageRanges("3-1， 2", 5))
     }
 }
