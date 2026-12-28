@@ -198,7 +198,7 @@ class OfflineOcrEngine(private val context: Context) : Closeable {
         val targetW = rawW + padRight
         val scaled = Bitmap.createScaledBitmap(lineBmp, rawW, REC_HEIGHT, true)
         val padded = Bitmap.createBitmap(targetW, REC_HEIGHT, Bitmap.Config.ARGB_8888)
-        try {
+        return try {
             val canvas = Canvas(padded)
             canvas.drawColor(Color.WHITE)
             canvas.drawBitmap(scaled, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
