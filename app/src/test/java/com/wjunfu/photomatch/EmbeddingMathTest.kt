@@ -78,7 +78,7 @@ class EmbeddingMathTest {
             )
             assertEquals(EmbeddingMath.DINO_GLOBAL_DIM, ext.global768.size)
             assertEquals(0f, ext.global768[dim + 99], 1e-5f) // Register noise must NOT leak into patches
-            assertEquals(4, ext.patchSubRegions384.size)
+            assertEquals(6, ext.patchSubRegions384.size)
             assertNotNull(ext.localPatches)
             assertEquals(grid * grid, ext.localPatches!!.patches.size)
 
@@ -196,6 +196,121 @@ class EmbeddingMathTest {
     }
 
     @Test
+    fun siglipInt8PackingAndDualBackboneRescueRealShotPhoto() {
+        val sigQuery = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.SIGLIP_DIM) { i -> if (i % 5 == 0) 1f else 0.1f })
+        val sigOther = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.SIGLIP_DIM) { i -> if (i % 5 == 2) 1f else 0.05f })
+        val packed = EmbeddingMath.packFloatListInt8(listOf(sigQuery, sigOther))
+        val unpacked = EmbeddingMath.unpackFloatListInt8(packed)
+        assertEquals(2, unpacked.size)
+        assertTrue(EmbeddingMath.cosineSimilarity(sigQuery, unpacked[0]) > 0.998f)
+
+        // Simulate white-bg query vs warm-lit real-shot photo: DINOv3 is moderate (0.50), but SigLIP 2 locks strongly!
+        val dinoQuery = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 1f else 0f })
+        val dinoMod = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 0.50f else if (it == 1) 0.866f else 0f })
+        val dinoDecoy = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 0.62f else if (it == 2) 0.78f else 0f })
+
+        val realShot = IndexedPhoto(1L, "u1", "real_showroom.jpg", "实拍", "", 1L, dinoMod, siglipVectors = listOf(sigQuery))
+        val decoy = IndexedPhoto(2L, "u2", "wrong_studio.jpg", "网图", "", 2L, dinoDecoy, siglipVectors = listOf(sigOther))
+
+        val ranked = EmbeddingMath.rankTopK(
+            query = dinoQuery,
+            candidates = listOf(decoy, realShot),
+            topK = 5,
+            minScore = 0.20f,
+            querySiglipVectors = listOf(sigQuery),
+            mode = SearchMode.SHAPE
+        )
+        assertEquals(2, ranked.size)
+        assertEquals("SigLIP 2 should rescue the real-shot photo above the studio decoy", 1L, ranked[0].photo.mediaId)
+        assertTrue(ranked[0].siglipScore > 0.90f)
+    }
+
+    @Test
+    fun normalizeRealPhotoLightingNeutralizesWarmYellowCast() {
+        // Simulated warm 2800K showroom image: strong R, medium G, weak B
+        val warm = IntArray(64 * 64) { i ->
+            val v = 90 + (i % 40)
+            val r = (v * 1.35f).toInt().coerceAtMost(255)
+            val g = (v * 1.05f).toInt().coerceAtMost(255)
+            val b = (v * 0.68f).toInt().coerceAtMost(255)
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        val fixed = EmbeddingMath.normalizeRealPhotoLighting(warm)
+        fun meanChannelDiff(pixels: IntArray): Double {
+            var rSum = 0.0
+            var bSum = 0.0
+            for (px in pixels) {
+                rSum += (px ushr 16) and 0xFF
+                bSum += px and 0xFF
+            }
+            return (rSum - bSum) / pixels.size
+        }
+        val beforeGap = meanChannelDiff(warm)
+        val afterGap = meanChannelDiff(fixed)
+        assertTrue("Expected warm R-B color cast to drop significantly ($afterGap < $beforeGap)", afterGap < beforeGap * 0.75)
+    }
+
+    @Test
+    fun visualAiRerankerParsesJsonWithThinkBlocksAndPromotesRealShotMatches() {
+        val raw = """
+            <think>Comparing #12 and #4 against query silhouette...</think>
+            ```json
+            {
+              "matches": [
+                {"id": "#12", "confidence": 95, "verdict": "同款实拍", "reason": "弧形扶手与胡桃木锥脚一致"},
+                {"id": 2, "confidence": 82, "verdict": "同款异色", "reason": "靠背拉点造型一致"}
+              ]
+            }
+            ```
+        """.trimIndent()
+        val verdicts = VisualAiReranker.parseVisualRerankJson(raw, maxCandidateNumber = 16)
+        assertEquals(2, verdicts.size)
+        assertEquals(12, verdicts[0].candidateNumber)
+        assertEquals(95, verdicts[0].confidence)
+        assertEquals("同款实拍", verdicts[0].verdict)
+
+        val dummyVec = floatArrayOf(1f, 0f)
+        val cands = (1..12).map { i ->
+            SearchMatch(
+                photo = IndexedPhoto(i.toLong(), "u$i", "p$i.jpg", "展厅", "", i.toLong(), dummyVec),
+                score = 0.80f - i * 0.02f
+            )
+        }
+        val promoted = VisualAiReranker.applyAiVisualRerank(cands, verdicts)
+        assertEquals(12, promoted.size)
+        assertEquals(12L, promoted[0].photo.mediaId)
+        assertEquals("同款实拍", promoted[0].aiVerdict)
+        assertEquals(2L, promoted[1].photo.mediaId)
+        assertEquals(1L, promoted[2].photo.mediaId)
+    }
+
+    @Test
+    fun visualAiSourcingKeywordsParserExtractsMultilingualLists() {
+        val raw = """{"summary":"奶油风弧形羊羔绒三人沙发","cn":["奶油风弧形沙发 1688"],"en":["curved boucle sofa"],"ru":["диван букле изогнутый"]}"""
+        val res = VisualAiReranker.parseSourcingKeywordsJson(raw)
+        assertEquals("奶油风弧形羊羔绒三人沙发", res.summary)
+        assertEquals(listOf("奶油风弧形沙发 1688"), res.cnKeywords)
+        assertEquals(listOf("curved boucle sofa"), res.enKeywords)
+        assertEquals(listOf("диван букле изогнутый"), res.ruKeywords)
+    }
+
+    @Test
+    fun webSourcingScriptsRespectsGuardsAndBuildsValidPayloads() {
+        assertTrue(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.ALIBABA_1688, "https://www.1688.com/"))
+        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.ALIBABA_1688, "https://s.1688.com/youyuan/index.htm?tab=imageSearch"))
+        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.TAOBAO, "https://login.taobao.com/member/login.jhtml"))
+        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.GOOGLE_LENS, "https://www.google.com/sorry/index"))
+        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/showcaptcha"))
+        assertTrue(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/images/"))
+        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/images/search?cbir_id=123"))
+
+        for (eng in SourcingEngine.entries) {
+            val js = WebSourcingScripts.buildAutoUploadScript(eng, "AAAA")
+            assertTrue("Script for $eng should embed base64 payload", js.contains("AAAA"))
+        }
+    }
+
+    @Test
     fun hsvHistogramDistinguishesRedFromBlue() {
         val w = 32
         val h = 32
@@ -215,8 +330,8 @@ class EmbeddingMathTest {
 
     @Test
     fun compareSemVerHandlesMajorBump() {
-        assertTrue(EmbeddingMath.compareSemVer("v2.0.0", "1.4.0") > 0)
-        assertEquals(0, EmbeddingMath.compareSemVer("v2.0.0", "2.0.0"))
-        assertTrue(EmbeddingMath.compareSemVer("v1.4.0", "2.0.0") < 0)
+        assertTrue(EmbeddingMath.compareSemVer("v3.0.0", "2.3.0") > 0)
+        assertEquals(0, EmbeddingMath.compareSemVer("v3.0.0", "3.0.0"))
+        assertTrue(EmbeddingMath.compareSemVer("v2.3.0", "3.0.0") < 0)
     }
 }

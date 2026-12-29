@@ -1,5 +1,6 @@
 package com.wjunfu.photomatch
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
@@ -25,11 +26,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
@@ -40,6 +45,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,6 +71,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -564,10 +572,12 @@ fun MatchPreviewDialog(
     match: SearchMatch,
     onDismiss: () -> Unit,
     onSearchWithThis: () -> Unit,
+    onWebSource: (() -> Unit)? = null,
     onShare: () -> Unit
 ) {
     val pct = (match.score * 100f).roundToInt().coerceIn(0, 100)
     val semPct = (match.semanticScore * 100f).roundToInt().coerceIn(0, 100)
+    val sigPct = if (match.siglipScore >= 0f) (match.siglipScore * 100f).roundToInt().coerceIn(0, 100) else -1
     val colPct = (match.colorScore * 100f).roundToInt().coerceIn(0, 100)
     val locPct = if (match.localScore >= 0f) (match.localScore * 100f).roundToInt().coerceIn(0, 100) else -1
     val geoPct = if (match.geometryScore >= 0f) (match.geometryScore * 100f).roundToInt().coerceIn(0, 100) else -1
@@ -599,11 +609,12 @@ fun MatchPreviewDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.height(2.dp))
+                        val sigSuffix = if (sigPct >= 0) " · 跨画风 $sigPct%" else ""
                         val detailLine = when {
-                            zoomPct >= 0 && locPct >= 0 -> "外形 $locPct% · 贴脸 $zoomPct% · 结构 ${max(0, geoPct)}%"
-                            locPct >= 0 && geoPct >= 0 -> "外形 $locPct% · 结构 $geoPct% · 色彩 $colPct%"
-                            locPct >= 0 -> "外形 $locPct% · 全局 $semPct% · 色彩 $colPct%"
-                            else -> "外形 $semPct% · 色彩 $colPct%"
+                            zoomPct >= 0 && locPct >= 0 -> "外形 $locPct% · 贴脸 $zoomPct%$sigSuffix"
+                            locPct >= 0 && geoPct >= 0 -> "外形 $locPct% · 结构 $geoPct%$sigSuffix"
+                            locPct >= 0 -> "外形 $locPct% · 综合 $semPct%$sigSuffix"
+                            else -> "综合 $semPct%$sigSuffix · 色彩 $colPct%"
                         }
                         Text(
                             text = detailLine,
@@ -618,6 +629,30 @@ fun MatchPreviewDialog(
                     }
                 }
 
+                if (match.aiVerdict != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF1F1C14),
+                        border = BorderStroke(0.7.dp, Color(0x66F59E0B))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFFFBBF24), modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(6.dp))
+                            val aiText = buildString {
+                                append("AI 终审「${match.aiVerdict}」")
+                                if (match.aiConfidence > 0) append(" ${match.aiConfidence}%")
+                                if (!match.aiReason.isNullOrBlank()) append(" · ${match.aiReason}")
+                            }
+                            Text(aiText, color = Color(0xFFFEF3C7), fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
                 Spacer(Modifier.height(10.dp))
                 AsyncImage(
                     model = Uri.parse(match.photo.uri),
@@ -625,7 +660,7 @@ fun MatchPreviewDialog(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(360.dp)
+                        .height(340.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black)
                 )
@@ -637,36 +672,231 @@ fun MatchPreviewDialog(
                     Text(match.photo.relativePath, color = MinimalPalette.Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
 
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
                         onClick = onSearchWithThis,
-                        modifier = Modifier.weight(1f).height(48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(13.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory)
                     ) {
-                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("以此再搜", fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("搜本地", fontSize = 13.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (onWebSource != null) {
+                        OutlinedButton(
+                            onClick = onWebSource,
+                            modifier = Modifier.weight(1f).height(46.dp),
+                            shape = RoundedCornerShape(13.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory)
+                        ) {
+                            Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("全网找款", fontSize = 13.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                     Button(
                         onClick = onShare,
-                        modifier = Modifier.weight(1f).height(48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(13.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MinimalPalette.Ivory,
                             contentColor = MinimalPalette.Ink
                         )
                     ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("发给微信", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("发微信", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Independent free Vision AI configuration dialog for Photo Search「AI 十六宫格视觉终审」
+ * and「AI 找款词」so it never disturbs the Scanner's AMD Token Factory configuration.
+ */
+@Composable
+fun VisionJudgeSettingsDialog(
+    context: Context,
+    onDismiss: () -> Unit,
+    onSavedAndRun: () -> Unit,
+    onToast: (String) -> Unit
+) {
+    val prefs = remember { VisionJudgePrefs(context) }
+    val initial = remember { prefs.load() }
+    val visionProviders = remember { CloudAiProvider.entries.filter { it.supportsVision } }
+
+    var provider by remember { mutableStateOf(initial.provider.takeIf { it.supportsVision } ?: CloudAiProvider.ZHIPU_FREE) }
+    var apiKey by remember { mutableStateOf(initial.apiKey) }
+    var endpoint by remember { mutableStateOf(initial.endpoint.ifBlank { provider.defaultEndpoint }) }
+    var model by remember { mutableStateOf(initial.model.ifBlank { provider.defaultModel }) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.93f)
+                .clip(RoundedCornerShape(24.dp))
+                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(24.dp)),
+            color = MinimalPalette.Surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("AI 视觉终审引擎", color = MinimalPalette.Ivory, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
+                        Text("1 次拼图看 16 张候选，专拎暗光/侧拍/杂乱实拍同款", color = MinimalPalette.Muted, fontSize = 11.5.sp)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                visionProviders.forEach { p ->
+                    val active = provider == p
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 7.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                provider = p
+                                endpoint = p.defaultEndpoint
+                                model = p.defaultModel
+                            },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (active) MinimalPalette.SurfaceAlt else MinimalPalette.Bg,
+                        border = BorderStroke(if (active) 1.1.dp else 0.6.dp, if (active) MinimalPalette.Ivory else MinimalPalette.Hairline)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(p.displayName, color = MinimalPalette.Ivory, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text("${p.badge} · ${p.keyUrlHint}", color = MinimalPalette.Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (active) {
+                                Icon(Icons.Default.Check, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("免费视觉模型 API Key（仅存本机）", fontSize = 12.sp) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MinimalPalette.Ivory,
+                        unfocusedBorderColor = MinimalPalette.Hairline,
+                        focusedTextColor = MinimalPalette.Ivory,
+                        unfocusedTextColor = MinimalPalette.Ivory,
+                        focusedLabelColor = MinimalPalette.Platinum,
+                        unfocusedLabelColor = MinimalPalette.Muted
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (provider == CloudAiProvider.CUSTOM_OPENAI) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = endpoint,
+                        onValueChange = { endpoint = it },
+                        label = { Text("Base URL / Endpoint", fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MinimalPalette.Ivory,
+                            unfocusedBorderColor = MinimalPalette.Hairline,
+                            focusedTextColor = MinimalPalette.Ivory,
+                            unfocusedTextColor = MinimalPalette.Ivory
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = model,
+                        onValueChange = { model = it },
+                        label = { Text("视觉模型名称", fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MinimalPalette.Ivory,
+                            unfocusedBorderColor = MinimalPalette.Hairline,
+                            focusedTextColor = MinimalPalette.Ivory,
+                            unfocusedTextColor = MinimalPalette.Ivory
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = "注：独立保存，不会影响扫描王里已配置好的 AMD 免费思考模型。",
+                    color = MinimalPalette.Subtle,
+                    fontSize = 11.sp
+                )
+
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(0.75f).height(46.dp),
+                        shape = RoundedCornerShape(13.dp),
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Platinum)
+                    ) {
+                        Text("取消", fontSize = 13.sp)
+                    }
+                    Button(
+                        onClick = {
+                            if (apiKey.trim().isEmpty()) {
+                                onToast("请先粘贴 API Key")
+                                return@Button
+                            }
+                            prefs.save(
+                                CloudAiConfig(
+                                    provider = provider,
+                                    apiKey = apiKey.trim(),
+                                    endpoint = endpoint.trim().ifBlank { provider.defaultEndpoint },
+                                    model = model.trim().ifBlank { provider.defaultModel }
+                                )
+                            )
+                            onToast("已保存视觉终审引擎")
+                            onSavedAndRun()
+                        },
+                        modifier = Modifier.weight(1.25f).height(46.dp),
+                        shape = RoundedCornerShape(13.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MinimalPalette.Ivory,
+                            contentColor = MinimalPalette.Ink
+                        )
+                    ) {
+                        Text("保存并开始终审", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                 }
             }

@@ -116,7 +116,7 @@ object ScanHistoryStore {
      */
     fun cleanupStaleCache(context: Context, nowMs: Long = System.currentTimeMillis()): Int {
         var deleted = 0
-        val dirs = listOf("captures", "exports", "scans", "updates")
+        val dirs = listOf("captures", "exports", "scans", "updates", "sourcing")
         for (name in dirs) {
             val dir = File(context.cacheDir, name)
             if (!dir.exists() || !dir.isDirectory) continue

@@ -151,7 +151,8 @@ class GalleryIndexer(
                                     dateModified = item.entry.dateModified,
                                     embedding = features.semantic,
                                     colorHist = features.colorHist,
-                                    regions = features.regions
+                                    regions = features.regions,
+                                    siglipVectors = features.siglipVectors
                                 )
                             )
                             newlyIndexed++

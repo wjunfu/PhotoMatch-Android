@@ -52,24 +52,27 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/photomatch-release.jks" >> "$GITHUB_ENV"
           fi
 
-      - name: Download Meta DINOv3-ViT-S/16 INT8 + PaddleOCR PP-OCRv5 Mobile ONNX models
+      - name: Download Meta DINOv3 + Google SigLIP 2 INT8 + PaddleOCR PP-OCRv5 Mobile ONNX models
         run: |
           rm -rf app/src/main/assets
-          mkdir -p app/src/main/assets/dinov3 app/src/main/assets/ocr
+          mkdir -p app/src/main/assets/dinov3 app/src/main/assets/siglip2 app/src/main/assets/ocr
           curl -fL "https://huggingface.co/onnx-community/dinov3-vits16-pretrain-lvd1689m-ONNX/resolve/main/onnx/model_quantized.onnx" \
             -o app/src/main/assets/dinov3/model_quantized.onnx
           curl -fL "https://huggingface.co/onnx-community/dinov3-vits16-pretrain-lvd1689m-ONNX/resolve/main/onnx/model_quantized.onnx_data" \
             -o app/src/main/assets/dinov3/model_quantized.onnx_data
+          curl -fL "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/vision_model_int8.onnx" \
+            -o app/src/main/assets/siglip2/vision_model_int8.onnx
           curl -fL "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx/resolve/main/ppocrv5_det.onnx" \
             -o app/src/main/assets/ocr/ppocrv5_det.onnx
           curl -fL "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx/resolve/main/ppocrv5_rec.onnx" \
             -o app/src/main/assets/ocr/ppocrv5_rec.onnx
           curl -fL "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt" \
             -o app/src/main/assets/ocr/ppocrv5_dict.txt
-          ls -lh app/src/main/assets/dinov3/ app/src/main/assets/ocr/
-          printf "%s\n%s\n%s\n%s\n%s\n" \
+          ls -lh app/src/main/assets/dinov3/ app/src/main/assets/siglip2/ app/src/main/assets/ocr/
+          printf "%s\n%s\n%s\n%s\n%s\n%s\n" \
             "7686e8c849202c4fdd67d1cd336449c29bdddbcca535d765d3014f50d04d516d  app/src/main/assets/dinov3/model_quantized.onnx" \
             "51572f7fc3c272eb574a70509ea1eeb7e674e5ca2cd96fec1632edb38983d529  app/src/main/assets/dinov3/model_quantized.onnx_data" \
+            "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70  app/src/main/assets/siglip2/vision_model_int8.onnx" \
             "1eb7b4f7ab657ebd1c66d5f79bca7497f29768a2e3c15e52daecbba1a8e4a039  app/src/main/assets/ocr/ppocrv5_det.onnx" \
             "243a0f06d826761323e9045e9b113ab2c191c3aa50565585e628300b8eda0224  app/src/main/assets/ocr/ppocrv5_rec.onnx" \
             "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b  app/src/main/assets/ocr/ppocrv5_dict.txt" \
@@ -103,20 +106,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          NOTES="### ${TAG} AMD Token Factory 免费思考模型深度接入 × 全链路系统与功能大升级
-          - **首发适配 AMD Token Factory 免费思考模型（\`DeepSeek-V4.1-Flash\` / \`GLM-5.3-Flash\` / \`Qwen4-35B-A3B\`）**：
-            - 预置 Base URL \`https://developer.amd.com.cn/radeon/api/v1\`，一键切换三大思考模型，仅需在手机本地填入自己的 Bearer API Key
-            - 专为免费档优化：分离 \`reasoning\` 思考流与 \`content\` 正文、默认给足 \`max_tokens = 4096\`（测试 \`1024\`，绝不被思考过程吃空）、180 秒长超时、客户端 4 RPM 速率保护与 HTTP 429 自动退避重试，并按北京时间 0 点显示今日调用次数
-            - **极省积分混合引擎**：先用本地免费去红章高清 OCR 提取带 X/Y 坐标的紧凑文本，再交给 AMD 思考模型纠错、算术验算与重构标准表格——比直传图片省约 90% Token，每日 5 积分可轻松处理大量合同！
-          - **重磅实用功能升级**：
-            - **一句话「AI 改合同」**：在电子合同工作台输入如“甲方改为XX公司，单价改 7200 并按 50% 重算定金”，AI 自动更新条款、总价、尾款与人民币中文大写金额，一键重出全新 A4 电子图 / 矢量 PDF / Word
-            - **多页合同合并识别 + 一键「导出表格 Excel (.csv)」**：连续拍摄多页合同可一次合并转完整电子稿，并支持直接将明细表导出 UTF-8 BOM \`.csv\` 用 Excel / WPS 打开零乱码
-            - **「历史电子合同」自动留存（最近 30 份）+ 启动自动清理 24h 过期缓存**：再也不怕关 App 丢稿，老合同点一下即可复改发新客户，长期使用不占手机空间
-          - **无感升级说明**：完整保留 \`DB_VERSION = 4\` DINOv3 相册多区域索引库，应用内一键升级免重扫相册！"
+          read -r -d '' NOTES <<'EOF_NOTES' || true
+          ### v3.0.0 满血三合一架构大升级：本地双核实拍引擎 × AI 十六宫格终审 × 全网找款聚合台
+          - **离线双核 AI 实拍搜图大跃升（`DINOv3 + Google SigLIP 2`）**：
+            - 新增 Google `SigLIP 2 Base-16 INT8` 跨画风视觉内核，与 `DINOv3` 融合打分，专治「精修白底网图 ↔ 展厅暗黄/45° 侧拍手机实拍图」漏搜难题
+            - 修复 4:3 横拍居中产品建档盲区：每张照片同时建立「全图 + 6 空间子区（含正中 64%/46%）+ 前景主体特写 + 宽图左右半幅」多维索引
+            - 进模型前自动执行**展厅暖光白平衡与暗部对比度拉平**，精排池从 Top-28 翻倍扩容至 **Top-52** 并升级 **MNN 双向互近邻 + 抗背景枢纽抑制**
+          - **新增一键「AI 十六宫格视觉终审」**：
+            - 将查询图与本地初筛 Top-16 自动拼成带 `#1~#16` 编号的高清对比拼图，**只发 1 次免费视觉大模型请求**（支持国内直连永久免费智谱 `GLM-4V-Flash` / 免绑卡免费 `Gemini 2.5 Flash`，独立保存不干扰扫描王的 AMD 免费模型），像资深买手一样无视灯光与杂乱背景，直接把同款实拍图拎至第 1 名并附结构比对理由
+          - **新增「全网找款聚合台」（移植开源 Chrome 识图插件机制，0 API 费用）**：
+            - 拍图/选图先用本地 AI 自动裁出干净单品主体，一屏聚合 **1688 · 淘宝 · 拼多多/AiPrice 聚合 · Google Lens · Yandex（俄区 Ozon/欧洲原图）· Bing · Wildberries**
+            - 持久化保留你的网页登录态，切标签自动注入单品图，并支持「静默喂图兜底」「存相册一键转本机 1688/淘宝/拼多多 App」与「AI 生成中/英/俄（Ozon）找款关键词」
+          - **升级说明**：因离线引擎升级为双核 `DINOv3 + SigLIP 2`（`DB_VERSION = 5`），首次打开会自动提示重建一次高精度双核索引，之后新增照片继续增量秒扫。
+          EOF_NOTES
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" \
-              --title "${TAG} 以图找图 × AMD 免费思考 AI 电子合同工作台（AI改合同 · 多页 · 历史 · 导表格）" \
+              --title "${TAG} 双核离线实拍搜图 × AI 十六宫格终审 × 国内外全网找款聚合台" \
               --notes "$NOTES"
           fi

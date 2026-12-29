@@ -46,12 +46,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -175,6 +177,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PhotoMatchScreen(
     db: PhotoIndexDb,
@@ -235,6 +238,11 @@ private fun PhotoMatchScreen(
     var multiSelectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
 
+    // AI 16-Grid Visual Judge & Multi-Platform Web Sourcing Hub state
+    var isAiVisualJudging by remember { mutableStateOf(false) }
+    var showVisionJudgeConfig by remember { mutableStateOf(false) }
+    var sourcingSubjectFile by remember { mutableStateOf<File?>(null) }
+
     // OTA Auto-Updater state
     var availableUpdate by remember { mutableStateOf<ReleaseUpdate?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
@@ -245,6 +253,56 @@ private fun PhotoMatchScreen(
     fun showToast(msg: String) {
         toastMessage = msg
         toastSeq++
+    }
+
+    fun openWebSourcingForUri(
+        uri: Uri,
+        manualCrop: NormalizedCropRect = NormalizedCropRect(),
+        autoBox: NormalizedCropRect? = null
+    ) {
+        scope.launch {
+            showToast("正在锁单品主体并打开全网找款…")
+            val exported = withContext(Dispatchers.IO) {
+                engine.exportSourcingSubjectFile(uri, manualCrop = manualCrop, autoDetectedBox = autoBox)
+            }
+            if (exported != null) {
+                sourcingSubjectFile = exported
+            } else {
+                showToast("无法读取该图片")
+            }
+        }
+    }
+
+    fun runAiVisualJudge() {
+        val qUri = queryUri ?: return
+        if (results.isEmpty() || isAiVisualJudging) return
+        val cfg = VisionJudgePrefs(context).load()
+        if (!cfg.isConfigured || !cfg.provider.supportsVision) {
+            showVisionJudgeConfig = true
+            return
+        }
+        isAiVisualJudging = true
+        scope.launch {
+            val res = VisualAiReranker.rerankWithVisionAi(
+                engine = engine,
+                queryUri = qUri,
+                queryCrop = queryCrop,
+                autoDetectedBox = queryFeatures?.autoDetectedBox,
+                candidates = results,
+                config = cfg
+            )
+            isAiVisualJudging = false
+            res.onSuccess { r ->
+                results = r.reranked
+                val sec = String.format(Locale.US, "%.1f", r.elapsedMs / 1000f)
+                showToast(
+                    if (r.matchedCount > 0) "AI 终审完成（${sec}s）· 已将 ${r.matchedCount} 张同款拎至最前"
+                    else "AI 终审完成（${sec}s）· 前 16 张未发现更优同款"
+                )
+            }.onFailure { err ->
+                showToast("AI 终审失败：${err.message?.take(60) ?: "请检查网络与 Key"}")
+            }
+        }
     }
 
     LaunchedEffect(toastSeq) {
@@ -277,9 +335,9 @@ private fun PhotoMatchScreen(
     ) {
         if (features.localPatches == null || stage1Matches.size <= 1) return
 
-        // Stage 2: High-res 256x256 (16x16) Sub-Object Presence + 2D Geometry Verification
+        // Stage 2: High-res 256x256 (16x16) MNN Sub-Object Presence + 2D Geometry Verification (Top-52)
         isReranking = true
-        searchStageLabel = "检出同款外形中…"
+        searchStageLabel = "双核检出同款外形中…"
         val stage2 = engine.rerankCandidates(
             queryFeatures = features,
             candidates = stage1Matches,
@@ -305,6 +363,7 @@ private fun PhotoMatchScreen(
                     topK = ImageEmbeddingEngine.STAGE2_QE_LIMIT,
                     minScore = minScore,
                     queryColor = features.colorHist,
+                    querySiglipVectors = features.siglipVectors,
                     galleryMean = galleryMean,
                     mode = mode,
                     excludeMediaIds = excludeIds + alreadyEvaluated
@@ -326,13 +385,13 @@ private fun PhotoMatchScreen(
                         byId[m.photo.mediaId] = m
                     }
                 }
-                merged = byId.values.sortedByDescending { it.score }.take(48)
+                merged = byId.values.sortedByDescending { it.score }.take(64)
                 results = merged
                 searchMs = System.currentTimeMillis() - t0
             }
         }
 
-        // Stage 3: Locate-and-Zoom Close-Up Verification on Top-8 small/cluttered candidate products
+        // Stage 3: Locate-and-Zoom Close-Up Verification on Top-12 small/cluttered candidate products
         searchStageLabel = "放大局部贴脸终审…"
         val stage3 = engine.zoomVerifyTopMatches(
             queryFeatures = features,
@@ -373,12 +432,14 @@ private fun PhotoMatchScreen(
                     val ranked = EmbeddingMath.rankTopK(
                         query = features.semantic,
                         candidates = cands,
-                        topK = 48,
+                        topK = 64,
                         minScore = minScore,
                         queryColor = features.colorHist,
                         queryFlipped = features.flippedSemantic,
                         extraQueryVectors = extraViews,
                         queryPatchSummary384 = features.patchSummary384,
+                        extraQueryPatchSummaries384 = features.extraPatchSummaries384,
+                        querySiglipVectors = features.siglipVectors,
                         galleryMean = mean,
                         mode = mode,
                         excludeMediaIds = excludeIds
@@ -439,12 +500,14 @@ private fun PhotoMatchScreen(
                     val ranked = EmbeddingMath.rankTopK(
                         query = extracted.semantic,
                         candidates = cands,
-                        topK = 48,
+                        topK = 64,
                         minScore = minScoreThreshold,
                         queryColor = extracted.colorHist,
                         queryFlipped = extracted.flippedSemantic,
                         extraQueryVectors = extraViews,
                         queryPatchSummary384 = extracted.patchSummary384,
+                        extraQueryPatchSummaries384 = extracted.extraPatchSummaries384,
+                        querySiglipVectors = extracted.siglipVectors,
                         galleryMean = mean,
                         mode = searchMode,
                         excludeMediaIds = excludeIds
@@ -538,6 +601,10 @@ private fun PhotoMatchScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> if (uri != null) runSearch(uri) }
 
+    val pickForWebSourcingLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri -> if (uri != null) openWebSourcingForUri(uri) }
+
     val addAnglePhotoLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -580,7 +647,7 @@ private fun PhotoMatchScreen(
             val cnt = withContext(Dispatchers.IO) { db.count() }
             if (cnt == 0) {
                 if (db.upgradedFromLegacyModel) {
-                    showToast("已升级 DINOv3 多区域引擎，请选择目录重建高精度索引")
+                    showToast("已升级 DINOv3 + SigLIP 2 双核离线引擎，请选择目录重建高精度索引")
                     openFolderPicker()
                 } else if (!folderPrefs.hasConfiguredFolders()) {
                     openFolderPicker()
@@ -867,7 +934,7 @@ private fun PhotoMatchScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "DINOv3 多区域索引 · 三阶外形终审",
+                            text = "DINOv3 + SigLIP 2 双核 · AI 终审 · 全网找款",
                             color = MinimalPalette.Muted,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -931,6 +998,33 @@ private fun PhotoMatchScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                            shape = RoundedCornerShape(13.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            border = BorderStroke(0.7.dp, MinimalPalette.Hairline),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = MinimalPalette.Bg,
+                                contentColor = MinimalPalette.Platinum
+                            ),
+                            onClick = {
+                                pickForWebSourcingLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            }
+                        ) {
+                            Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "全网找款 · 1688 / 淘宝 / 拼多多 / Lens / Yandex",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -1183,6 +1277,100 @@ private fun PhotoMatchScreen(
                                         color = if (active) MinimalPalette.Ink else MinimalPalette.Muted,
                                         fontSize = 12.sp,
                                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+
+                        // Compact action row: AI 16-Grid Visual Judge (long-press to switch Vision AI key) + Web Sourcing Hub
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .combinedClickable(
+                                        enabled = !isSearching && !isAiVisualJudging && results.isNotEmpty(),
+                                        onClick = { runAiVisualJudge() },
+                                        onLongClick = { showVisionJudgeConfig = true }
+                                    ),
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFF1E1B14),
+                                border = BorderStroke(0.7.dp, Color(0x55F59E0B))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (isAiVisualJudging) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(13.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = Color(0xFFFBBF24)
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Default.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = Color(0xFFFBBF24),
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = if (isAiVisualJudging) "AI 看图终审中…" else "AI 十六宫格终审",
+                                        color = Color(0xFFFEF3C7),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = queryUri != null) {
+                                        queryUri?.let { u ->
+                                            openWebSourcingForUri(
+                                                uri = u,
+                                                manualCrop = queryCrop,
+                                                autoBox = queryFeatures?.autoDetectedBox
+                                            )
+                                        }
+                                    },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MinimalPalette.SurfaceAlt,
+                                border = BorderStroke(0.7.dp, MinimalPalette.Hairline)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Default.Public,
+                                        contentDescription = null,
+                                        tint = MinimalPalette.Ivory,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = "全网找同款",
+                                        color = MinimalPalette.Ivory,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -1458,6 +1646,10 @@ private fun PhotoMatchScreen(
                 previewMatch = null
                 runSearch(Uri.parse(match.photo.uri), crop = NormalizedCropRect(), excludeId = match.photo.mediaId)
             },
+            onWebSource = {
+                previewMatch = null
+                openWebSourcingForUri(Uri.parse(match.photo.uri))
+            },
             onShare = {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "image/*"
@@ -1466,6 +1658,26 @@ private fun PhotoMatchScreen(
                 }
                 context.startActivity(Intent.createChooser(shareIntent, "发送给微信"))
             }
+        )
+    }
+
+    sourcingSubjectFile?.let { subjectFile ->
+        WebSourcingHubDialog(
+            subjectFile = subjectFile,
+            onDismiss = { sourcingSubjectFile = null },
+            onToast = ::showToast
+        )
+    }
+
+    if (showVisionJudgeConfig) {
+        VisionJudgeSettingsDialog(
+            context = context,
+            onDismiss = { showVisionJudgeConfig = false },
+            onSavedAndRun = {
+                showVisionJudgeConfig = false
+                runAiVisualJudge()
+            },
+            onToast = ::showToast
         )
     }
 }
@@ -1564,8 +1776,12 @@ private fun MinimalMatchCard(
                 .aspectRatio(0.95f)
                 .clip(RoundedCornerShape(16.dp))
                 .border(
-                    width = if (selected) 2.dp else 0.6.dp,
-                    color = if (selected) MinimalPalette.Ivory else MinimalPalette.Hairline,
+                    width = if (selected) 2.dp else if (match.aiVerdict != null) 1.2.dp else 0.6.dp,
+                    color = when {
+                        selected -> MinimalPalette.Ivory
+                        match.aiVerdict != null -> Color(0x99F59E0B)
+                        else -> MinimalPalette.Hairline
+                    },
                     shape = RoundedCornerShape(16.dp)
                 )
         ) {
@@ -1575,6 +1791,27 @@ private fun MinimalMatchCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
+            // Subtle warm-amber AI Visual Judge pill at top-left when confirmed by Vision AI
+            if (match.aiVerdict != null) {
+                Surface(
+                    color = Color(0xDD1F1A10),
+                    shape = RoundedCornerShape(100.dp),
+                    border = BorderStroke(0.6.dp, Color(0x99F59E0B)),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = "AI · ${match.aiVerdict}",
+                        color = Color(0xFFFDE68A),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp)
+                    )
+                }
+            }
             // Subtle frosted similarity pill at bottom-left
             Surface(
                 color = Color(0xBB09090B),
@@ -1621,8 +1858,8 @@ private fun MinimalMatchCard(
             modifier = Modifier.padding(horizontal = 2.dp)
         )
         Text(
-            text = match.photo.bucketName,
-            color = MinimalPalette.Subtle,
+            text = if (!match.aiReason.isNullOrBlank()) match.aiReason else match.photo.bucketName,
+            color = if (!match.aiReason.isNullOrBlank()) Color(0xFFFDE68A) else MinimalPalette.Subtle,
             fontSize = 11.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
