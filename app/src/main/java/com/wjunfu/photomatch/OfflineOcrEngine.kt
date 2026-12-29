@@ -41,6 +41,7 @@ data class OcrLineResult(
 data class OcrResult(
     val fullText: String,
     val markdown: String,
+    val spatialText: String,
     val lines: List<OcrLineResult>,
     val elapsedMs: Long
 )
@@ -127,7 +128,7 @@ class OfflineOcrEngine(private val context: Context) : Closeable {
         try {
             val boxes = detectTextBoxesSmart(det, cleanBmp)
             if (boxes.isEmpty()) {
-                return@withContext OcrResult("", "", emptyList(), System.currentTimeMillis() - t0)
+                return@withContext OcrResult("", "", "", emptyList(), System.currentTimeMillis() - t0)
             }
 
             val lines = ArrayList<OcrLineResult>(boxes.size)
@@ -146,9 +147,11 @@ class OfflineOcrEngine(private val context: Context) : Closeable {
 
             val fullText = formatLinesToParagraphs(lines)
             val markdown = formatLinesToContractMarkdown(lines, cleanBmp.width)
+            val spatial = formatLinesWithSpatialCoords(lines, cleanBmp.width)
             OcrResult(
                 fullText = fullText,
                 markdown = markdown,
+                spatialText = spatial,
                 lines = lines,
                 elapsedMs = System.currentTimeMillis() - t0
             )
@@ -539,6 +542,41 @@ class OfflineOcrEngine(private val context: Context) : Closeable {
                     sectionRegex.matches(joined) -> sb.append("\n## ").append(joined).append("\n")
                     else -> sb.append(joined).append("\n")
                 }
+            }
+            return sb.toString().trim()
+        }
+
+        /**
+         * Formats OCR lines with normalized X% positions per visual row so reasoning LLMs
+         * (e.g. AMD Token Factory DeepSeek-V4.1-Flash / GLM-5.3-Flash / Qwen4-35B-A3B)
+         * can reconstruct exact multi-column tables and centered headers with minimal tokens.
+         */
+        fun formatLinesWithSpatialCoords(lines: List<OcrLineResult>, pageWidth: Int): String {
+            if (lines.isEmpty()) return ""
+            val rows = ArrayList<MutableList<OcrLineResult>>()
+            for (line in lines) {
+                val lastRow = rows.lastOrNull()
+                if (lastRow != null) {
+                    val ref = lastRow.first()
+                    val tol = max(ref.box.height, line.box.height) * 0.58f
+                    if (abs(line.box.centerY - ref.box.centerY) <= tol) {
+                        lastRow.add(line)
+                        continue
+                    }
+                }
+                rows.add(mutableListOf(line))
+            }
+            val pw = max(1, pageWidth).toFloat()
+            val sb = StringBuilder()
+            rows.forEachIndexed { idx, row ->
+                row.sortBy { it.box.left }
+                sb.append("[L").append(idx + 1).append("] ")
+                row.forEachIndexed { cIdx, item ->
+                    if (cIdx > 0) sb.append("  |  ")
+                    val xPct = ((item.box.left / pw) * 100f).roundToInt().coerceIn(0, 99)
+                    sb.append("[X=").append(xPct).append("%] ").append(item.text.trim())
+                }
+                sb.append("\n")
             }
             return sb.toString().trim()
         }

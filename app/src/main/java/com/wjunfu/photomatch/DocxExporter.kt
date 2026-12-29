@@ -118,6 +118,49 @@ object DocxExporter {
         return out.toString()
     }
 
+    /**
+     * Extracts all Markdown tables from a contract/quotation into a UTF-8 BOM `.csv` file
+     * that opens cleanly in Microsoft Excel, WPS Office, and WeChat with zero Chinese mojibake.
+     * Returns total exported rows (0 if no tables found).
+     */
+    fun exportTablesToCsv(markdown: String, outFile: File): Int {
+        val (csv, rows) = buildCsvFromMarkdown(markdown)
+        if (rows <= 0) return 0
+        outFile.parentFile?.mkdirs()
+        FileOutputStream(outFile).use { fos ->
+            // UTF-8 BOM so Excel detects Chinese UTF-8 automatically
+            fos.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
+            fos.write(csv.toByteArray(Charsets.UTF_8))
+        }
+        return rows
+    }
+
+    fun buildCsvFromMarkdown(markdown: String): Pair<String, Int> {
+        val tables = ContractRenderer.parseContractBlocks(markdown)
+            .filterIsInstance<ContractBlock.Table>()
+        if (tables.isEmpty()) return "" to 0
+        val sb = StringBuilder()
+        var rowCount = 0
+        tables.forEachIndexed { tIdx, tbl ->
+            if (tIdx > 0) sb.append("\n")
+            val allRows = listOf(tbl.headers) + tbl.rows
+            for (row in allRows) {
+                sb.append(row.joinToString(",") { escapeCsvCell(it) }).append("\r\n")
+                rowCount++
+            }
+        }
+        return sb.toString() to rowCount
+    }
+
+    private fun escapeCsvCell(cell: String): String {
+        val clean = cell.replace("\r\n", " ").replace("\n", " ")
+        return if (clean.contains(',') || clean.contains('"')) {
+            "\"${clean.replace("\"", "\"\"")}\""
+        } else {
+            clean
+        }
+    }
+
     private fun writeEntry(zip: ZipOutputStream, name: String, content: String) {
         zip.putNextEntry(ZipEntry(name))
         zip.write(content.toByteArray(Charsets.UTF_8))

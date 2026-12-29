@@ -30,6 +30,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,11 +40,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -279,11 +283,11 @@ fun QuadAdjustDialog(
 }
 
 /**
- * Full Electronic Contract Studio Dialog:
- * - Tab 0 ("电子版预览"): Live computer-typeset A4 electronic contract preview (zero photo traces!)
- * - Tab 1 ("编辑内容"): Directly edit party names, prices, dates, or table cells; copy or run Cloud AI re-parse
- * - Tab 2 ("AI 核对"): One-tap AI contract key-facts & risk audit (when free Cloud AI is configured)
- * - 1-tap export bar: Save HD A4 Images to Gallery / Share A4 Image to WeChat / Vector PDF / Word (.docx)
+ * Full Electronic Contract Studio Dialog (v2.3.0):
+ * - Tab 0 ("电子版预览"): Live computer-typeset A4 electronic contract preview (multi-page capable!)
+ * - Tab 1 ("编辑内容"): Direct edit + "AI 改合同" natural-language edit (auto recalculates prices & Chinese uppercase RMB) + Excel CSV table export
+ * - Tab 2 ("AI 核对"): One-tap contract key-facts & arithmetic risk audit with collapsible reasoning view for thinking models
+ * - 1-tap export bar: Save HD A4 Images / Share Image to WeChat / Vector PDF / Word (.docx)
  */
 @Composable
 fun ElectronicContractDialog(
@@ -291,6 +295,8 @@ fun ElectronicContractDialog(
     sourceEngineLabel: String,
     elapsedMs: Long,
     aiConfig: CloudAiConfig,
+    aiPrefs: CloudAiPrefs,
+    onSaveToHistory: (String) -> Unit,
     onRequestCloudAiReparse: (() -> Unit)? = null,
     onOpenAiSettings: () -> Unit,
     onDismiss: () -> Unit,
@@ -304,10 +310,20 @@ fun ElectronicContractDialog(
     var previewIndex by remember { mutableIntStateOf(0) }
     var isRendering by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
-    var aiReviewText by remember { mutableStateOf<String?>(null) }
-    var isReviewing by remember { mutableStateOf(false) }
 
-    // Re-render A4 electronic preview whenever markdown changes or preview tab is selected
+    // AI natural-language contract editor state
+    var aiEditPrompt by remember { mutableStateOf("") }
+    var isAiEditing by remember { mutableStateOf(false) }
+
+    // AI review + reasoning trace state
+    var aiReviewResult by remember { mutableStateOf<CloudReviewResult?>(null) }
+    var isReviewing by remember { mutableStateOf(false) }
+    var showReasoning by remember { mutableStateOf(false) }
+
+    val hasTables = remember(markdown) {
+        ContractRenderer.parseContractBlocks(markdown).any { it is ContractBlock.Table }
+    }
+
     LaunchedEffect(markdown, activeTab) {
         if (activeTab == 0) {
             isRendering = true
@@ -328,7 +344,10 @@ fun ElectronicContractDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (markdown.isNotBlank()) onSaveToHistory(markdown)
+            onDismiss()
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
@@ -339,7 +358,6 @@ fun ElectronicContractDialog(
             color = MinimalPalette.Surface
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                // Header
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -351,21 +369,24 @@ fun ElectronicContractDialog(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "$sourceEngineLabel · ${elapsedMs}ms · 可改字重排",
+                            text = "$sourceEngineLabel · ${elapsedMs}ms · 自动存历史",
                             color = MinimalPalette.Muted,
                             fontSize = 11.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = {
+                        if (markdown.isNotBlank()) onSaveToHistory(markdown)
+                        onDismiss()
+                    }) {
                         Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
                     }
                 }
 
                 Spacer(Modifier.height(10.dp))
 
-                // Segmented tabs: 电子版预览 | 编辑内容 | AI 核对
+                // Segmented tabs: 电子版预览 | 编辑 / AI改 | AI 核对
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -375,7 +396,7 @@ fun ElectronicContractDialog(
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    val tabTitles = listOf("电子版预览", "编辑内容", "AI 核对")
+                    val tabTitles = listOf("电子版预览", "编辑/AI改", "AI 核对")
                     tabTitles.forEachIndexed { idx, label ->
                         val sel = activeTab == idx
                         Box(
@@ -385,11 +406,11 @@ fun ElectronicContractDialog(
                                 .background(if (sel) MinimalPalette.Ivory else Color.Transparent)
                                 .clickable {
                                     activeTab = idx
-                                    if (idx == 2 && aiReviewText == null && !isReviewing && aiConfig.isConfigured && markdown.isNotBlank()) {
+                                    if (idx == 2 && aiReviewResult == null && !isReviewing && aiConfig.isConfigured && markdown.isNotBlank()) {
                                         isReviewing = true
                                         scope.launch {
-                                            val res = CloudVisionAi.reviewContract(markdown, aiConfig)
-                                            res.onSuccess { aiReviewText = it }
+                                            val res = CloudVisionAi.reviewContract(markdown, aiConfig, aiPrefs)
+                                            res.onSuccess { aiReviewResult = it }
                                                 .onFailure { onToast("AI 核对失败：${it.message ?: "请检查网络"}") }
                                             isReviewing = false
                                         }
@@ -412,10 +433,8 @@ fun ElectronicContractDialog(
 
                 Spacer(Modifier.height(10.dp))
 
-                // Tab Body
                 when (activeTab) {
                     0 -> {
-                        // Live A4 electronic contract preview
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -438,7 +457,7 @@ fun ElectronicContractDialog(
                             } else if (isRendering) {
                                 CircularProgressIndicator(color = MinimalPalette.Ivory, strokeWidth = 2.dp)
                             } else {
-                                Text("暂无内容，请切到「编辑内容」录入或检查识别结果", color = MinimalPalette.Muted, fontSize = 12.sp)
+                                Text("暂无内容，请切到「编辑/AI改」录入或核对", color = MinimalPalette.Muted, fontSize = 12.sp)
                             }
 
                             if (previewPages.size > 1) {
@@ -479,8 +498,76 @@ fun ElectronicContractDialog(
                     }
 
                     1 -> {
-                        // Direct Markdown / Text Editor
                         Column(modifier = Modifier.fillMaxWidth()) {
+                            // AI Natural-Language Quick Contract Edit Bar
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = aiEditPrompt,
+                                    onValueChange = { aiEditPrompt = it },
+                                    placeholder = {
+                                        Text("AI改合同：如“甲方改为XX公司，单价改7200重算定金”", color = MinimalPalette.Subtle, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    },
+                                    singleLine = true,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = MinimalPalette.Ivory,
+                                        unfocusedTextColor = MinimalPalette.Ivory,
+                                        focusedBorderColor = MinimalPalette.Platinum,
+                                        unfocusedBorderColor = MinimalPalette.Hairline,
+                                        focusedContainerColor = MinimalPalette.Bg,
+                                        unfocusedContainerColor = MinimalPalette.Bg
+                                    ),
+                                    shape = RoundedCornerShape(11.dp),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    modifier = Modifier.height(50.dp),
+                                    enabled = !isAiEditing && aiEditPrompt.isNotBlank(),
+                                    shape = RoundedCornerShape(11.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MinimalPalette.Ivory, contentColor = MinimalPalette.Ink),
+                                    onClick = {
+                                        if (!aiConfig.isConfigured) {
+                                            onOpenAiSettings()
+                                            return@Button
+                                        }
+                                        isAiEditing = true
+                                        scope.launch {
+                                            val res = CloudVisionAi.editContractWithInstruction(
+                                                currentMarkdown = markdown,
+                                                userInstruction = aiEditPrompt,
+                                                config = aiConfig,
+                                                prefs = aiPrefs
+                                            )
+                                            isAiEditing = false
+                                            res.onSuccess { updated ->
+                                                markdown = updated.markdown
+                                                aiEditPrompt = ""
+                                                aiReviewResult = null
+                                                onSaveToHistory(updated.markdown)
+                                                activeTab = 0
+                                                onToast("AI 已完成改合同并重算金额（${updated.elapsedMs / 1000}s）")
+                                            }.onFailure {
+                                                onToast("AI 修改失败：${it.message ?: "请重试"}")
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Text(
+                                        text = if (isAiEditing) "思考中…" else "AI改",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+
                             OutlinedTextField(
                                 value = markdown,
                                 onValueChange = { markdown = it },
@@ -498,14 +585,16 @@ fun ElectronicContractDialog(
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(310.dp)
+                                    .height(248.dp)
                             )
+
                             Spacer(Modifier.height(8.dp))
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedButton(
-                                    modifier = Modifier.weight(1f).height(40.dp),
+                                    modifier = Modifier.weight(0.9f).height(38.dp),
                                     shape = RoundedCornerShape(10.dp),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                     border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
                                     onClick = {
@@ -514,15 +603,48 @@ fun ElectronicContractDialog(
                                         onToast("已复制全文")
                                     }
                                 ) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("复制全文", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("复制", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                                 }
+
+                                if (hasTables) {
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1.1f).height(38.dp),
+                                        enabled = !isExporting,
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
+                                        onClick = {
+                                            isExporting = true
+                                            scope.launch {
+                                                val pair = withContext(Dispatchers.IO) {
+                                                    val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                                    val out = File(dir, "ContractTable_${System.currentTimeMillis()}.csv")
+                                                    val rows = DocxExporter.exportTablesToCsv(markdown, out)
+                                                    out to rows
+                                                }
+                                                isExporting = false
+                                                if (pair.second > 0) {
+                                                    PdfToolbox.shareFile(context, pair.first, "text/csv", "导出表格 Excel (CSV)")
+                                                } else {
+                                                    onToast("当前内容未检测到表格")
+                                                }
+                                            }
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(13.dp))
+                                        Spacer(Modifier.width(3.dp))
+                                        Text("导出表格", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
+                                    }
+                                }
+
                                 if (onRequestCloudAiReparse != null) {
                                     OutlinedButton(
-                                        modifier = Modifier.weight(1.3f).height(40.dp),
+                                        modifier = Modifier.weight(1.25f).height(38.dp),
                                         shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                                         colors = ButtonDefaults.outlinedButtonColors(
                                             containerColor = MinimalPalette.SurfaceAlt,
@@ -536,11 +658,11 @@ fun ElectronicContractDialog(
                                             }
                                         }
                                     ) {
-                                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
-                                        Spacer(Modifier.width(4.dp))
+                                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(13.dp))
+                                        Spacer(Modifier.width(3.dp))
                                         Text(
-                                            text = if (aiConfig.isConfigured) "云端 AI 重新精排" else "接入免费 AI 精排",
-                                            fontSize = 12.sp,
+                                            text = if (aiConfig.isConfigured) "AI 深度精排" else "配置免费 AI",
+                                            fontSize = 11.5.sp,
                                             maxLines = 1,
                                             softWrap = false
                                         )
@@ -551,7 +673,6 @@ fun ElectronicContractDialog(
                     }
 
                     else -> {
-                        // AI Contract Summary & Risk Audit
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -570,10 +691,10 @@ fun ElectronicContractDialog(
                                     ) {
                                         Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MinimalPalette.Platinum, modifier = Modifier.size(28.dp))
                                         Spacer(Modifier.height(10.dp))
-                                        Text("配置免费云端 AI 解锁合同核对", color = MinimalPalette.Ivory, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                        Text("接入 AMD 免费思考模型解锁合同核对", color = MinimalPalette.Ivory, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                         Spacer(Modifier.height(4.dp))
                                         Text(
-                                            "支持智谱免费 GLM-4V-Flash / Google 免费 Gemini，自动核对甲乙方、金额、定金、交期与风险点",
+                                            "支持 DeepSeek-V4.1-Flash / GLM-5.3-Flash / Qwen4-35B-A3B，自动演算核对总价、定金尾款、大写金额与违约风险",
                                             color = MinimalPalette.Muted,
                                             fontSize = 12.sp
                                         )
@@ -583,7 +704,7 @@ fun ElectronicContractDialog(
                                             colors = ButtonDefaults.buttonColors(containerColor = MinimalPalette.Ivory, contentColor = MinimalPalette.Ink),
                                             onClick = onOpenAiSettings
                                         ) {
-                                            Text("立即配置（免绑卡）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                            Text("立即填入 Key", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
                                 }
@@ -595,13 +716,46 @@ fun ElectronicContractDialog(
                                     ) {
                                         CircularProgressIndicator(color = MinimalPalette.Ivory, strokeWidth = 2.dp)
                                         Spacer(Modifier.height(10.dp))
-                                        Text("${aiConfig.provider.displayName} 正在核对条款与金额…", color = MinimalPalette.Muted, fontSize = 12.5.sp)
+                                        Text("${aiConfig.model} 正在深度思考并核对金额与条款…", color = MinimalPalette.Muted, fontSize = 12.5.sp)
+                                        Spacer(Modifier.height(4.dp))
+                                        Text("思考型免费模型可能需 15~60 秒，请稍候", color = MinimalPalette.Subtle, fontSize = 11.sp)
                                     }
                                 }
                                 else -> {
+                                    val rev = aiReviewResult
                                     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                                        if (rev != null && rev.reasoning.isNotBlank()) {
+                                            Surface(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(bottom = 10.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable { showReasoning = !showReasoning },
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = MinimalPalette.SurfaceAlt,
+                                                border = BorderStroke(0.6.dp, MinimalPalette.Hairline)
+                                            ) {
+                                                Column(modifier = Modifier.padding(10.dp)) {
+                                                    Text(
+                                                        text = if (showReasoning) "▼ 收起思考过程（${rev.reasoning.length}字）" else "▶ 查看模型思考与验算过程（${rev.reasoning.length}字）",
+                                                        color = MinimalPalette.Platinum,
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                    if (showReasoning) {
+                                                        Spacer(Modifier.height(6.dp))
+                                                        Text(
+                                                            text = rev.reasoning,
+                                                            color = MinimalPalette.Muted,
+                                                            fontSize = 11.5.sp,
+                                                            lineHeight = 17.sp
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                         Text(
-                                            text = aiReviewText ?: "点击上方标签开始 AI 核对",
+                                            text = rev?.summary ?: "点击上方标签开始 AI 核对",
                                             color = MinimalPalette.Ivory,
                                             fontSize = 13.sp,
                                             lineHeight = 20.sp
@@ -625,6 +779,7 @@ fun ElectronicContractDialog(
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
                         onClick = {
+                            onSaveToHistory(markdown)
                             isExporting = true
                             scope.launch {
                                 val saved = withContext(Dispatchers.IO) {
@@ -660,6 +815,7 @@ fun ElectronicContractDialog(
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
                         onClick = {
+                            onSaveToHistory(markdown)
                             isExporting = true
                             scope.launch {
                                 val file = withContext(Dispatchers.IO) {
@@ -693,6 +849,7 @@ fun ElectronicContractDialog(
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MinimalPalette.Ivory, contentColor = MinimalPalette.Ink),
                         onClick = {
+                            onSaveToHistory(markdown)
                             isExporting = true
                             scope.launch {
                                 val file = withContext(Dispatchers.IO) {
@@ -718,6 +875,7 @@ fun ElectronicContractDialog(
                         border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
                         onClick = {
+                            onSaveToHistory(markdown)
                             isExporting = true
                             scope.launch {
                                 val file = withContext(Dispatchers.IO) {
@@ -1369,13 +1527,13 @@ private fun PdfToolActionRow(
 }
 
 /**
- * Zero-credit-card Free Cloud Vision AI configuration dialog:
- * Presets for Zhipu GLM-4V-Flash (free in China), Google Gemini 2.5 Flash (free tier),
- * Aliyun Qwen-VL-Max, and Custom OpenAI-compatible vision endpoints.
+ * Free Cloud AI configuration dialog featuring AMD Token Factory Free Tier
+ * (DeepSeek-V4.1-Flash / GLM-5.3-Flash / Qwen4-35B-A3B) + Zhipu / Gemini / Qwen / Custom presets.
  */
 @Composable
 fun CloudAiConfigDialog(
     initialConfig: CloudAiConfig,
+    aiPrefs: CloudAiPrefs,
     onDismiss: () -> Unit,
     onSave: (CloudAiConfig) -> Unit,
     onToast: (String) -> Unit
@@ -1386,6 +1544,7 @@ fun CloudAiConfigDialog(
     var endpoint by remember(initialConfig) { mutableStateOf(initialConfig.endpoint) }
     var model by remember(initialConfig) { mutableStateOf(initialConfig.model) }
     var isTesting by remember { mutableStateOf(false) }
+    val todayCalls = remember { aiPrefs.getTodayBeijingCallCount() }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1405,19 +1564,19 @@ fun CloudAiConfigDialog(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("云端视觉 AI（免绑卡免费额度）", color = MinimalPalette.Ivory, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text("免费云端 AI 引擎", color = MinimalPalette.Ivory, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         Spacer(Modifier.height(2.dp))
-                        Text("填好免费 Key 后，自动解锁复杂合同表格 1:1 精排与核对", color = MinimalPalette.Muted, fontSize = 12.sp)
+                        Text("已适配 AMD Token Factory 思考模型 · 180s 超时 · 4 RPM 保护", color = MinimalPalette.Muted, fontSize = 11.5.sp)
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
 
                 // Provider preset cards
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     CloudAiProvider.entries.forEach { item ->
                         val selected = provider == item
                         Surface(
@@ -1434,15 +1593,15 @@ fun CloudAiConfigDialog(
                             border = BorderStroke(if (selected) 1.2.dp else 0.7.dp, if (selected) MinimalPalette.Ivory else MinimalPalette.Hairline)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(item.displayName, color = MinimalPalette.Ivory, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                    Text(item.displayName, color = MinimalPalette.Ivory, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Spacer(Modifier.height(2.dp))
-                                    Text(item.keyUrlHint, color = MinimalPalette.Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(item.keyUrlHint, color = MinimalPalette.Muted, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                Spacer(Modifier.width(8.dp))
+                                Spacer(Modifier.width(6.dp))
                                 Surface(
                                     shape = RoundedCornerShape(100.dp),
                                     color = if (selected) MinimalPalette.Ivory else MinimalPalette.Surface
@@ -1450,10 +1609,10 @@ fun CloudAiConfigDialog(
                                     Text(
                                         text = item.badge,
                                         color = if (selected) MinimalPalette.Ink else MinimalPalette.Muted,
-                                        fontSize = 10.5.sp,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                                     )
                                 }
                             }
@@ -1461,13 +1620,61 @@ fun CloudAiConfigDialog(
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                // Model selector chips when provider has multiple models (e.g. AMD Token Factory)
+                if (provider.presetModels.size > 1) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("选择模型", color = MinimalPalette.Platinum, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        items(provider.presetModels) { m ->
+                            val active = model == m
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(100.dp))
+                                    .clickable { model = m },
+                                shape = RoundedCornerShape(100.dp),
+                                color = if (active) MinimalPalette.Ivory else MinimalPalette.Bg,
+                                border = BorderStroke(0.8.dp, if (active) MinimalPalette.Ivory else MinimalPalette.Hairline)
+                            ) {
+                                Text(
+                                    text = m,
+                                    color = if (active) MinimalPalette.Ink else MinimalPalette.Platinum,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (provider == CloudAiProvider.AMD_TOKEN_FACTORY) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MinimalPalette.Bg,
+                        border = BorderStroke(0.6.dp, MinimalPalette.Hairline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "已自动配置：离线 OCR 提坐标 → 思考模型精排（极省每日 5 积分）· 分离 reasoning/content · 今日已调用 $todayCalls 次（北京时间 0 点重置）",
+                            color = MinimalPalette.Muted,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
 
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
-                    label = { Text("免费 API Key（仅加密存在本机）", color = MinimalPalette.Muted, fontSize = 12.sp) },
-                    placeholder = { Text("留空则自动使用本地离线识别引擎", color = MinimalPalette.Subtle, fontSize = 12.sp) },
+                    label = { Text("API Key（仅存本机，不上传不写代码）", color = MinimalPalette.Muted, fontSize = 12.sp) },
+                    placeholder = { Text("粘贴你的 Bearer API Key，留空则纯离线", color = MinimalPalette.Subtle, fontSize = 12.sp) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = MinimalPalette.Ivory,
@@ -1484,7 +1691,7 @@ fun CloudAiConfigDialog(
                     OutlinedTextField(
                         value = endpoint,
                         onValueChange = { endpoint = it },
-                        label = { Text("接口地址 (Chat Completions URL)", color = MinimalPalette.Muted, fontSize = 12.sp) },
+                        label = { Text("Base URL 或 /chat/completions 地址", color = MinimalPalette.Muted, fontSize = 12.sp) },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = MinimalPalette.Ivory,
@@ -1499,7 +1706,7 @@ fun CloudAiConfigDialog(
                     OutlinedTextField(
                         value = model,
                         onValueChange = { model = it },
-                        label = { Text("视觉模型名", color = MinimalPalette.Muted, fontSize = 12.sp) },
+                        label = { Text("模型名", color = MinimalPalette.Muted, fontSize = 12.sp) },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = MinimalPalette.Ivory,
@@ -1524,11 +1731,16 @@ fun CloudAiConfigDialog(
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MinimalPalette.Ivory),
                         onClick = {
                             isTesting = true
-                            val cfg = CloudAiConfig(provider, apiKey.trim(), endpoint.trim(), model.trim())
+                            val cfg = CloudAiConfig(
+                                provider = provider,
+                                apiKey = apiKey.trim(),
+                                endpoint = endpoint.trim().ifBlank { provider.defaultEndpoint },
+                                model = model.trim().ifBlank { provider.defaultModel }
+                            )
                             scope.launch {
-                                val res = CloudVisionAi.testConnection(cfg)
+                                val res = CloudVisionAi.testConnection(cfg, aiPrefs)
                                 isTesting = false
-                                res.onSuccess { onToast("连接成功：${provider.displayName}") }
+                                res.onSuccess { reply -> onToast("连接成功（${cfg.model}）：$reply") }
                                     .onFailure { onToast("连接失败：${it.message ?: "请核对 Key"}") }
                             }
                         }
@@ -1551,12 +1763,115 @@ fun CloudAiConfigDialog(
                         }
                     ) {
                         Text(
-                            text = if (apiKey.isBlank()) "仅用离线引擎" else "保存并启用 AI",
+                            text = if (apiKey.isBlank()) "仅用离线引擎" else "保存并启用",
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             softWrap = false
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Saved Electronic Contract History dialog: reopen any past contract in 1 tap to view,
+ * edit with AI for a new customer, or export Image / Vector PDF / Word / Excel.
+ */
+@Composable
+fun ContractHistoryDialog(
+    records: List<SavedContractRecord>,
+    onOpenRecord: (SavedContractRecord) -> Unit,
+    onDeleteRecord: (Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val fmt = remember { java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .clip(RoundedCornerShape(24.dp))
+                .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(24.dp)),
+            color = MinimalPalette.Surface
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("历史电子合同", color = MinimalPalette.Ivory, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
+                        Text("点任意记录直接打开复改或导图/PDF（自动留存最近30份）", color = MinimalPalette.Muted, fontSize = 11.5.sp)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted)
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                if (records.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("暂无历史电子合同，拍一张合同并点「识别转电子合同」后会自动保存", color = MinimalPalette.Muted, fontSize = 12.5.sp)
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        records.forEach { rec ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { onOpenRecord(rec) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = MinimalPalette.SurfaceAlt,
+                                border = BorderStroke(0.7.dp, MinimalPalette.Hairline)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = rec.title,
+                                            color = MinimalPalette.Ivory,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(Modifier.height(3.dp))
+                                        Text(
+                                            text = "${fmt.format(java.util.Date(rec.updatedAtMs))} · ${rec.engineLabel}",
+                                            color = MinimalPalette.Muted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        modifier = Modifier.size(32.dp),
+                                        onClick = { onDeleteRecord(rec.id) }
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "删除", tint = MinimalPalette.Subtle, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

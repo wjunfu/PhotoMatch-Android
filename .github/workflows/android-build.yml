@@ -103,14 +103,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          NOTES="### ${TAG} 拍完即自动精准拉平 · 零手动切边升级（免重扫相册）
-          - **拍完/选图全自动一次到位（告别手动点「切边→自动识别→确认拉平」）**：升级为**单次高清解码 + 多阈值抗反光形态学四边识别 + Sobel 边缘打分 + 鲁棒直线交点拟合**，彻底解决深色桌面反光、大理石噪点、边角阴影导致的自动识别偏差
-          - **拉平后自动去黑边残影**：自动内缩 0.6% 并巡检四边暗边，出图即刻纯白无黑边、小字激光级黑锐、红章与产品彩图原色保真
-          - **完整保留 v2.2.0 全部能力**：电子合同工作台（自动识别重排全新 A4 电子图片 / 矢量 PDF / 带表格 Word）+ 免费免绑卡云端视觉 AI + DINOv3 相册多区域索引库免重扫"
+          NOTES="### ${TAG} AMD Token Factory 免费思考模型深度接入 × 全链路系统与功能大升级
+          - **首发适配 AMD Token Factory 免费思考模型（\`DeepSeek-V4.1-Flash\` / \`GLM-5.3-Flash\` / \`Qwen4-35B-A3B\`）**：
+            - 预置 Base URL \`https://developer.amd.com.cn/radeon/api/v1\`，一键切换三大思考模型，仅需在手机本地填入自己的 Bearer API Key
+            - 专为免费档优化：分离 \`reasoning\` 思考流与 \`content\` 正文、默认给足 \`max_tokens = 4096\`（测试 \`1024\`，绝不被思考过程吃空）、180 秒长超时、客户端 4 RPM 速率保护与 HTTP 429 自动退避重试，并按北京时间 0 点显示今日调用次数
+            - **极省积分混合引擎**：先用本地免费去红章高清 OCR 提取带 X/Y 坐标的紧凑文本，再交给 AMD 思考模型纠错、算术验算与重构标准表格——比直传图片省约 90% Token，每日 5 积分可轻松处理大量合同！
+          - **重磅实用功能升级**：
+            - **一句话「AI 改合同」**：在电子合同工作台输入如“甲方改为XX公司，单价改 7200 并按 50% 重算定金”，AI 自动更新条款、总价、尾款与人民币中文大写金额，一键重出全新 A4 电子图 / 矢量 PDF / Word
+            - **多页合同合并识别 + 一键「导出表格 Excel (.csv)」**：连续拍摄多页合同可一次合并转完整电子稿，并支持直接将明细表导出 UTF-8 BOM \`.csv\` 用 Excel / WPS 打开零乱码
+            - **「历史电子合同」自动留存（最近 30 份）+ 启动自动清理 24h 过期缓存**：再也不怕关 App 丢稿，老合同点一下即可复改发新客户，长期使用不占手机空间
+          - **无感升级说明**：完整保留 \`DB_VERSION = 4\` DINOv3 相册多区域索引库，应用内一键升级免重扫相册！"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" \
-              --title "${TAG} 合同扫描王（拍完即自动抗反光拉平 · 零手动切边）" \
+              --title "${TAG} 以图找图 × AMD 免费思考 AI 电子合同工作台（AI改合同 · 多页 · 历史 · 导表格）" \
               --notes "$NOTES"
           fi

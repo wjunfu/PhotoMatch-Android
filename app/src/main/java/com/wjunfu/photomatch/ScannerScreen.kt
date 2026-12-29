@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.SaveAlt
@@ -103,15 +104,17 @@ private data class ScannedPage(
 private data class ElectronicContractDraft(
     val markdown: String,
     val engineLabel: String,
-    val elapsedMs: Long
+    val elapsedMs: Long,
+    val historyId: Long? = null
 )
 
 /**
  * Contract-focused Document Scanner & Electronic Contract Studio ("扫描王")
  * matching the app's Obsidian x Ivory minimalist design language:
  * - Pro HD_CONTRACT electronic reproduction (pure white paper, laser-black 9pt text, vivid red seal, color photos)
- * - 1-tap "转电子合同": Free Cloud Vision AI (Zhipu GLM-4V-Flash / Gemini 2.5 Flash / Qwen-VL) or enhanced
- *   red-seal-free tiled offline OCR -> editable Markdown -> A4 HD Image / Vector PDF / Word (.docx)
+ * - 1-tap "转电子合同": Supports AMD Token Factory Free Reasoning AI (DeepSeek-V4.1-Flash / GLM-5.3-Flash / Qwen4-35B-A3B)
+ *   via compact offline spatial OCR -> reasoning LLM pipeline, Vision AI presets, multi-page contracts, AI contract edit,
+ *   Excel CSV table export, and local contract history.
  */
 @Composable
 fun ScannerTabContent(
@@ -124,6 +127,7 @@ fun ScannerTabContent(
     val aiPrefs = remember { CloudAiPrefs(context) }
 
     var aiConfig by remember { mutableStateOf(aiPrefs.load()) }
+    var historyRecords by remember { mutableStateOf(ScanHistoryStore.loadAll(context)) }
     val pages = remember { mutableStateListOf<ScannedPage>() }
     var activeIndex by remember { mutableIntStateOf(0) }
     var isProcessing by remember { mutableStateOf(false) }
@@ -139,6 +143,7 @@ fun ScannerTabContent(
     var showIdCardDialog by remember { mutableStateOf(false) }
     var showPdfToolboxDialog by remember { mutableStateOf(false) }
     var showAiConfigDialog by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
     var electronicDraft by remember { mutableStateOf<ElectronicContractDraft?>(null) }
 
     fun renderBitmapToDisk(
@@ -201,54 +206,114 @@ fun ScannerTabContent(
     }
 
     fun convertActivePageToElectronicContract(preferCloudAi: Boolean = true) {
-        val page = pages.getOrNull(activeIndex) ?: return
-        if (isProcessing) return
+        if (pages.isEmpty() || isProcessing) return
+        val snapshot = pages.toList()
         isProcessing = true
         val useCloud = preferCloudAi && aiConfig.isConfigured
-        processingLabel = if (useCloud) {
-            "${aiConfig.provider.displayName} 正在识别合同与表格…"
-        } else {
-            "去红章 + 高清分块识别合同内容…"
+        val singlePageVision = useCloud && snapshot.size == 1 && aiConfig.provider.supportsVision
+
+        processingLabel = when {
+            singlePageVision -> "${aiConfig.model} 正在识别合同与表格…"
+            useCloud -> "第 1 步：离线去红章提取 ${snapshot.size} 页坐标文本…"
+            else -> "去红章 + 高清分块识别 ${snapshot.size} 页合同…"
         }
+
         scope.launch {
+            val tStart = System.currentTimeMillis()
             try {
-                // Feed the clean warped original or HD page for maximum readability
-                val bmp = withContext(Dispatchers.IO) {
-                    BitmapFactory.decodeFile(page.renderedPath)
-                }
-                if (bmp == null) {
-                    onToast("读取页面失败，请重试")
-                    return@launch
-                }
-                try {
-                    if (useCloud) {
-                        val cloudRes = CloudVisionAi.reconstructContractMarkdown(bmp, aiConfig)
+                // Fast path for single-page Multimodal Vision APIs (Zhipu / Gemini / Qwen-VL)
+                if (singlePageVision) {
+                    val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(snapshot.first().renderedPath) }
+                    if (bmp != null) {
+                        val cloudRes = try {
+                            CloudVisionAi.reconstructContractFromImage(bmp, aiConfig, aiPrefs)
+                        } finally {
+                            bmp.recycle()
+                        }
                         if (cloudRes.isSuccess) {
                             val r = cloudRes.getOrThrow()
+                            val saved = withContext(Dispatchers.IO) {
+                                ScanHistoryStore.saveRecord(context, r.markdown, r.providerLabel)
+                            }
+                            historyRecords = withContext(Dispatchers.IO) { ScanHistoryStore.loadAll(context) }
                             electronicDraft = ElectronicContractDraft(
                                 markdown = r.markdown,
-                                engineLabel = "云端 AI · ${r.providerLabel}",
-                                elapsedMs = r.elapsedMs
+                                engineLabel = r.providerLabel,
+                                elapsedMs = r.elapsedMs,
+                                historyId = saved.id
                             )
                             return@launch
                         } else {
-                            onToast("云端 AI 暂不可用，已自动切换离线引擎：${cloudRes.exceptionOrNull()?.message.orEmpty().take(36)}")
-                            processingLabel = "正在用离线引擎识别…"
+                            // Gracefully fall back to Offline Spatial OCR -> Reasoning LLM!
+                            processingLabel = "视觉接口暂未就绪，自动改用离线坐标 + AI 精排…"
                         }
                     }
-                    val offlineRes = ocrEngine.recognize(bmp)
-                    if (offlineRes.markdown.isBlank()) {
-                        onToast("未识别到文字，建议正对合同重拍或接入免费云端 AI")
-                    } else {
-                        electronicDraft = ElectronicContractDraft(
-                            markdown = offlineRes.markdown,
-                            engineLabel = "离线增强 · 去红章高清分块",
-                            elapsedMs = offlineRes.elapsedMs
-                        )
-                    }
-                } finally {
-                    bmp.recycle()
                 }
+
+                // Multi-page or AMD Token Factory Hybrid Pipeline:
+                // Step 1: Run red-seal-free 2-tile HD offline OCR on all pages (0 tokens spent!)
+                val spatialBuilder = StringBuilder()
+                val offlineMdBuilder = StringBuilder()
+                snapshot.forEachIndexed { idx, p ->
+                    processingLabel = "正在提取第 ${idx + 1} / ${snapshot.size} 页文字与坐标…"
+                    val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(p.renderedPath) }
+                    if (bmp != null) {
+                        val res = try {
+                            ocrEngine.recognize(bmp)
+                        } finally {
+                            bmp.recycle()
+                        }
+                        if (res.spatialText.isNotBlank()) {
+                            if (snapshot.size > 1) spatialBuilder.append("--- 第 ${idx + 1} 页 ---\n")
+                            spatialBuilder.append(res.spatialText).append("\n\n")
+                        }
+                        if (res.markdown.isNotBlank()) {
+                            if (offlineMdBuilder.isNotEmpty()) offlineMdBuilder.append("\n\n---\n\n")
+                            offlineMdBuilder.append(res.markdown)
+                        }
+                    }
+                }
+
+                val combinedSpatial = spatialBuilder.toString().trim()
+                val combinedOfflineMd = offlineMdBuilder.toString().trim()
+                if (combinedSpatial.isBlank() && combinedOfflineMd.isBlank()) {
+                    onToast("未识别到文字，建议正对合同重拍后再试")
+                    return@launch
+                }
+
+                // Step 2: Send ultra-compact spatial OCR draft to AMD Token Factory / Reasoning LLM!
+                if (useCloud) {
+                    processingLabel = "${aiConfig.model} 正在深度思考精排表格与核对金额（免费档可能需 15~60s）…"
+                    val aiRes = CloudVisionAi.reconstructContractFromSpatialOcr(combinedSpatial, aiConfig, aiPrefs)
+                    if (aiRes.isSuccess) {
+                        val r = aiRes.getOrThrow()
+                        val saved = withContext(Dispatchers.IO) {
+                            ScanHistoryStore.saveRecord(context, r.markdown, r.providerLabel)
+                        }
+                        historyRecords = withContext(Dispatchers.IO) { ScanHistoryStore.loadAll(context) }
+                        electronicDraft = ElectronicContractDraft(
+                            markdown = r.markdown,
+                            engineLabel = r.providerLabel,
+                            elapsedMs = System.currentTimeMillis() - tStart,
+                            historyId = saved.id
+                        )
+                        return@launch
+                    } else {
+                        onToast("云端 AI 暂不可用，已保底输出本地识别稿：${aiRes.exceptionOrNull()?.message.orEmpty().take(42)}")
+                    }
+                }
+
+                val label = if (snapshot.size > 1) "离线增强 · ${snapshot.size}页合并" else "离线增强 · 去红章高清分块"
+                val saved = withContext(Dispatchers.IO) {
+                    ScanHistoryStore.saveRecord(context, combinedOfflineMd, label)
+                }
+                historyRecords = withContext(Dispatchers.IO) { ScanHistoryStore.loadAll(context) }
+                electronicDraft = ElectronicContractDraft(
+                    markdown = combinedOfflineMd,
+                    engineLabel = label,
+                    elapsedMs = System.currentTimeMillis() - tStart,
+                    historyId = saved.id
+                )
             } catch (e: Throwable) {
                 onToast("识别失败：${e.message ?: "请重试"}")
             } finally {
@@ -411,7 +476,7 @@ fun ScannerTabContent(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = if (aiConfig.isConfigured) {
-                            "纯白保红章 · ${aiConfig.provider.displayName}"
+                            "纯白保红章 · ${aiConfig.model}"
                         } else {
                             "纯白黑字保红章 · 内容转电子图/PDF"
                         },
@@ -422,6 +487,41 @@ fun ScannerTabContent(
                     )
                 }
             }
+
+            // History Pill
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable {
+                        historyRecords = ScanHistoryStore.loadAll(context)
+                        showHistoryDialog = true
+                    },
+                shape = RoundedCornerShape(10.dp),
+                color = MinimalPalette.Surface,
+                border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.History,
+                        contentDescription = null,
+                        tint = MinimalPalette.Platinum,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        text = if (historyRecords.isEmpty()) "历史" else "历史 ${historyRecords.size}",
+                        color = MinimalPalette.Ivory,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            Spacer(Modifier.width(6.dp))
 
             // Free Cloud AI Config Pill
             Surface(
@@ -603,8 +703,8 @@ fun ScannerTabContent(
                     ScannerToolTile(
                         modifier = Modifier.weight(1f),
                         icon = Icons.Default.AutoAwesome,
-                        title = if (aiConfig.isConfigured) "云端 AI 已启用" else "接入免费 AI",
-                        subtitle = if (aiConfig.isConfigured) aiConfig.provider.displayName else "免绑卡 · 精排表格",
+                        title = if (aiConfig.isConfigured) "云端 AI 已启用" else "AMD 免费思考模型",
+                        subtitle = if (aiConfig.isConfigured) aiConfig.model else "DeepSeek-V4.1 · GLM-5.3",
                         onClick = { showAiConfigDialog = true }
                     )
                 }
@@ -992,6 +1092,15 @@ fun ScannerTabContent(
             sourceEngineLabel = draft.engineLabel,
             elapsedMs = draft.elapsedMs,
             aiConfig = aiConfig,
+            aiPrefs = aiPrefs,
+            onSaveToHistory = { updatedMd ->
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        ScanHistoryStore.saveRecord(context, updatedMd, draft.engineLabel, existingId = draft.historyId)
+                    }
+                    historyRecords = withContext(Dispatchers.IO) { ScanHistoryStore.loadAll(context) }
+                }
+            },
             onRequestCloudAiReparse = if (pages.isNotEmpty()) {
                 {
                     electronicDraft = null
@@ -1009,14 +1118,37 @@ fun ScannerTabContent(
     if (showAiConfigDialog) {
         CloudAiConfigDialog(
             initialConfig = aiConfig,
+            aiPrefs = aiPrefs,
             onDismiss = { showAiConfigDialog = false },
             onSave = { cfg ->
                 aiPrefs.save(cfg)
-                aiConfig = cfg
+                aiConfig = aiPrefs.load()
                 showAiConfigDialog = false
-                onToast(if (cfg.isConfigured) "已启用云端 AI：${cfg.provider.displayName}" else "已切换为本地离线模式")
+                onToast(if (cfg.isConfigured) "已启用云端 AI：${cfg.model}" else "已切换为本地离线模式")
             },
             onToast = onToast
+        )
+    }
+
+    if (showHistoryDialog) {
+        ContractHistoryDialog(
+            records = historyRecords,
+            onOpenRecord = { rec ->
+                showHistoryDialog = false
+                electronicDraft = ElectronicContractDraft(
+                    markdown = rec.markdown,
+                    engineLabel = rec.engineLabel,
+                    elapsedMs = 0L,
+                    historyId = rec.id
+                )
+            },
+            onDeleteRecord = { id ->
+                scope.launch {
+                    historyRecords = withContext(Dispatchers.IO) { ScanHistoryStore.deleteRecord(context, id) }
+                    onToast("已删除该条历史记录")
+                }
+            },
+            onDismiss = { showHistoryDialog = false }
         )
     }
 

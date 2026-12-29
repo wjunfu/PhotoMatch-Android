@@ -250,4 +250,77 @@ class ScannerToolsTest {
         assertEquals(listOf(0, 1, 2, 3), PdfToolbox.parsePageRanges("", 4))
         assertEquals(listOf(0, 1, 2), PdfToolbox.parsePageRanges("3-1， 2", 5))
     }
+
+    @Test
+    fun amdTokenFactory_normalizesEndpointAndParsesReasoningFields() {
+        assertEquals(
+            "https://developer.amd.com.cn/radeon/api/v1/chat/completions",
+            CloudVisionAi.normalizeChatCompletionsEndpoint("https://developer.amd.com.cn/radeon/api/v1", false)
+        )
+        assertEquals(
+            "https://developer.amd.com.cn/radeon/api/v1/chat/completions",
+            CloudVisionAi.normalizeChatCompletionsEndpoint("https://developer.amd.com.cn/radeon/api/v1/chat/completions/", false)
+        )
+
+        val reasoningJson = """
+            {
+              "choices": [{
+                "message": {
+                  "reasoning": "核对 3400 + 3400 = 6800，大写陆仟捌佰元整正确",
+                  "content": "# 供货合同\n合计：6800元"
+                }
+              }]
+            }
+        """.trimIndent()
+        val parsed = CloudVisionAi.parseOpenAiResponse(reasoningJson)
+        assertTrue(parsed.reasoning.contains("3400 + 3400 = 6800"))
+        assertEquals("# 供货合同\n合计：6800元", parsed.content)
+
+        val inlineThinkJson = """
+            {
+              "choices": [{
+                "message": {
+                  "content": "<think>正在验算单价</think># 报价单"
+                }
+              }]
+            }
+        """.trimIndent()
+        val parsed2 = CloudVisionAi.parseOpenAiResponse(inlineThinkJson)
+        assertEquals("正在验算单价", parsed2.reasoning)
+        assertEquals("# 报价单", parsed2.content)
+    }
+
+    @Test
+    fun spatialOcrAndExcelCsvAndHistoryTitle_workCleanly() {
+        val lines = listOf(
+            OcrLineResult("供货合同", 0.98f, OcrBox(420, 40, 580, 90)),
+            OcrLineResult("桌子", 0.95f, OcrBox(60, 200, 140, 230)),
+            OcrLineResult("6800", 0.97f, OcrBox(520, 202, 600, 232))
+        )
+        val spatial = OfflineOcrEngine.formatLinesWithSpatialCoords(lines, pageWidth = 1000)
+        assertTrue(spatial.contains("[L1] [X=42%] 供货合同"))
+        assertTrue(spatial.contains("[X=6%] 桌子  |  [X=52%] 6800"))
+
+        val md = """
+            # 供货合同
+            | 产品名称 | 备注 | 单价 |
+            | --- | --- | --- |
+            | 实木桌 | 含木架, 不含税 | 6800 |
+        """.trimIndent()
+        assertEquals("供货合同", ScanHistoryStore.extractContractTitle(md))
+
+        val tmpCsv = File.createTempFile("photomatch_table_", ".csv")
+        try {
+            val rows = DocxExporter.exportTablesToCsv(md, tmpCsv)
+            assertEquals(2, rows)
+            val bytes = tmpCsv.readBytes()
+            assertEquals(0xEF.toByte(), bytes[0])
+            assertEquals(0xBB.toByte(), bytes[1])
+            assertEquals(0xBF.toByte(), bytes[2])
+            val text = String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+            assertTrue(text.contains("\"含木架, 不含税\""))
+        } finally {
+            tmpCsv.delete()
+        }
+    }
 }

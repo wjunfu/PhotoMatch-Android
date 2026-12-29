@@ -570,6 +570,7 @@ private fun PhotoMatchScreen(
     }
 
     LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { ScanHistoryStore.cleanupStaleCache(context) }
         checkUpdates(manual = false)
     }
 
