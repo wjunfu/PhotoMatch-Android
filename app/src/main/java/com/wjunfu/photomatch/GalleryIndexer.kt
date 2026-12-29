@@ -152,7 +152,8 @@ class GalleryIndexer(
                                     embedding = features.semantic,
                                     colorHist = features.colorHist,
                                     regions = features.regions,
-                                    siglipVectors = features.siglipVectors
+                                    siglipVectors = features.siglipVectors,
+                                    shapeSignatures = features.shapeSignatures
                                 )
                             )
                             newlyIndexed++

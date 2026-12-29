@@ -364,6 +364,7 @@ private fun PhotoMatchScreen(
                     minScore = minScore,
                     queryColor = features.colorHist,
                     querySiglipVectors = features.siglipVectors,
+                    queryShapeSignatures = features.shapeSignatures,
                     galleryMean = galleryMean,
                     mode = mode,
                     excludeMediaIds = excludeIds + alreadyEvaluated
@@ -391,7 +392,7 @@ private fun PhotoMatchScreen(
             }
         }
 
-        // Stage 3: Locate-and-Zoom Close-Up Verification on Top-12 small/cluttered candidate products
+        // Stage 3: Locate-and-Zoom Close-Up Verification on Top-10 small/cluttered candidate products
         searchStageLabel = "放大局部贴脸终审…"
         val stage3 = engine.zoomVerifyTopMatches(
             queryFeatures = features,
@@ -440,6 +441,7 @@ private fun PhotoMatchScreen(
                         queryPatchSummary384 = features.patchSummary384,
                         extraQueryPatchSummaries384 = features.extraPatchSummaries384,
                         querySiglipVectors = features.siglipVectors,
+                        queryShapeSignatures = features.shapeSignatures,
                         galleryMean = mean,
                         mode = mode,
                         excludeMediaIds = excludeIds
@@ -508,6 +510,7 @@ private fun PhotoMatchScreen(
                         queryPatchSummary384 = extracted.patchSummary384,
                         extraQueryPatchSummaries384 = extracted.extraPatchSummaries384,
                         querySiglipVectors = extracted.siglipVectors,
+                        queryShapeSignatures = extracted.shapeSignatures,
                         galleryMean = mean,
                         mode = searchMode,
                         excludeMediaIds = excludeIds
@@ -647,7 +650,7 @@ private fun PhotoMatchScreen(
             val cnt = withContext(Dispatchers.IO) { db.count() }
             if (cnt == 0) {
                 if (db.upgradedFromLegacyModel) {
-                    showToast("已升级 DINOv3 + SigLIP 2 双核离线引擎，请选择目录重建高精度索引")
+                    showToast("已升级「AI 抠图去背景 · 纯外形引擎」，请选择目录重建纯外形索引")
                     openFolderPicker()
                 } else if (!folderPrefs.hasConfiguredFolders()) {
                     openFolderPicker()
@@ -808,7 +811,7 @@ private fun PhotoMatchScreen(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         val txt = if (prog != null && prog.total > 0) {
-                            "DINOv3 多区域提取特征  ${prog.processed} / ${prog.total}"
+                            "AI 抠图去背景 · 提取纯外形特征  ${prog.processed} / ${prog.total}"
                         } else {
                             "正在扫描新增照片…"
                         }
@@ -934,7 +937,7 @@ private fun PhotoMatchScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "DINOv3 + SigLIP 2 双核 · AI 终审 · 全网找款",
+                            text = "AI 离线抠图去背景 · 纯产品外形精准搜",
                             color = MinimalPalette.Muted,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -1152,7 +1155,9 @@ private fun PhotoMatchScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 val angleSuffix = if (extraAngleUris.isNotEmpty()) " · ${1 + extraAngleUris.size}图联合" else ""
                                 val cropTag = when {
+                                    !queryCrop.isFullFrame() && queryFeatures?.didEraseBackground == true -> "已框选并抠除背景$angleSuffix"
                                     !queryCrop.isFullFrame() -> "已框选主体$angleSuffix"
+                                    queryFeatures?.didEraseBackground == true -> "已自动抠除背景 · 纯外形$angleSuffix"
                                     queryFeatures?.autoDetectedBox != null -> "自动锁主体$angleSuffix"
                                     else -> "主产品外形$angleSuffix"
                                 }
@@ -1168,10 +1173,10 @@ private fun PhotoMatchScreen(
                                 val hasZoomVerified = results.any { it.isZoomVerified }
                                 val hasReranked = results.any { it.isReranked }
                                 val sub = when {
-                                    isSearching -> "DINOv3 提取高清外形中…"
-                                    isReranking -> "找到 ${results.size} 张 · ${searchStageLabel.ifBlank { "外形精排中…" }}"
-                                    hasZoomVerified -> "找到 ${results.size} 张 · 三阶终审完成"
-                                    hasReranked -> "找到 ${results.size} 张 · 已完成外形检出"
+                                    isSearching -> "AI 自动抠除房间背景 · 提取纯外形…"
+                                    isReranking -> "找到 ${results.size} 张 · ${searchStageLabel.ifBlank { "纯外形结构精排中…" }}"
+                                    hasZoomVerified -> "找到 ${results.size} 张 · 去背景纯外形终审完成"
+                                    hasReranked -> "找到 ${results.size} 张 · 已完成去背景外形检出"
                                     else -> "找到 ${results.size} 张 · ${searchMs}ms"
                                 }
                                 Text(sub, color = MinimalPalette.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

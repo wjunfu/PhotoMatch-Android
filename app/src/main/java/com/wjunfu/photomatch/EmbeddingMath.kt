@@ -11,9 +11,9 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 enum class SearchMode(val label: String, val semanticWeight: Float, val colorWeight: Float) {
-    SHAPE("外形优先", 0.95f, 0.05f),
-    BALANCED("智能综合", 0.85f, 0.15f),
-    COLOR("同色同款", 0.62f, 0.38f)
+    SHAPE("外形优先", 1.00f, 0.00f),
+    BALANCED("智能综合", 0.88f, 0.12f),
+    COLOR("同色同款", 0.64f, 0.36f)
 }
 
 data class NormalizedCropRect(
@@ -65,10 +65,10 @@ data class DinoExtracted(
 
 /**
  * Compact multi-region descriptors stored per indexed gallery photo:
- * - `regions768`: 1..2 real cropped DINOv3 768-d embeddings (e.g. auto-detected subject,
- *   or Left/Right 62% showroom halves for wide photos).
- * - `patchSubs384`: 4 Gram-anchored spatial sub-region 384-d embeddings (Left/Right/Top/Bottom)
- *   extracted for free from Pass 1's 14x14 DINOv3 spatial patch grid.
+ * - `regions768`: 1..3 background-erased sub-object DINOv3 768-d embeddings (e.g. Left/Right
+ *   masked halves for wide multi-furniture shots).
+ * - `patchSubs384`: 6 Gram-anchored spatial sub-region 384-d embeddings extracted from the
+ *   background-erased product cutout.
  */
 data class PhotoRegions(
     val regions768: List<FloatArray> = emptyList(),
@@ -89,7 +89,9 @@ data class PhotoFeatures(
     val extraQueryVectors768: List<FloatArray> = emptyList(),
     val extraLocalPatchSets: List<PatchSet> = emptyList(),
     val regions: PhotoRegions = PhotoRegions(),
-    val siglipVectors: List<FloatArray> = emptyList()
+    val siglipVectors: List<FloatArray> = emptyList(),
+    val shapeSignatures: List<FloatArray> = emptyList(),
+    val didEraseBackground: Boolean = false
 )
 
 data class IndexedPhoto(
@@ -102,7 +104,8 @@ data class IndexedPhoto(
     val embedding: FloatArray,
     val colorHist: FloatArray = FloatArray(0),
     val regions: PhotoRegions = PhotoRegions(),
-    val siglipVectors: List<FloatArray> = emptyList()
+    val siglipVectors: List<FloatArray> = emptyList(),
+    val shapeSignatures: List<FloatArray> = emptyList()
 )
 
 data class SearchMatch(
@@ -110,6 +113,7 @@ data class SearchMatch(
     val score: Float,
     val semanticScore: Float = score,
     val siglipScore: Float = -1f,
+    val shapeScore: Float = -1f,
     val colorScore: Float = 0f,
     val localScore: Float = -1f,
     val geometryScore: Float = -1f,
@@ -134,6 +138,7 @@ object EmbeddingMath {
     const val DINO_DIM = 384
     const val DINO_GLOBAL_DIM = DINO_DIM * 2 // 768 = [CLS || SalientPatchPool]
     const val SIGLIP_DIM = 768
+    const val SHAPE_SIG_DIM = ProductShapeMath.SHAPE_SIG_DIM // 144 = 64 silhouette + 64 masked edge-HOG + 16 geometry
     const val DINO_REGISTER_TOKENS = 4
     const val DINO_PATCH_OFFSET = 1 + DINO_REGISTER_TOKENS // token 0 = CLS, 1..4 = registers, 5.. = spatial patches
     const val MEAN_CENTER_ALPHA = 0.85f
@@ -255,13 +260,15 @@ object EmbeddingMath {
         buildSubRegions: Boolean = false,
         buildLocalPatches: Boolean = false,
         foregroundOnlyForQuery: Boolean = false,
-        isManuallyCropped: Boolean = false
+        isManuallyCropped: Boolean = false,
+        foregroundMaskGrid: FloatArray? = null
     ): DinoExtracted {
         val patchCount = gridSize * gridSize
         val expectedTokens = patchOffset + patchCount
         require(flatTokens.size >= expectedTokens * dim && gridSize >= 4) {
             "Unexpected DINOv3 token tensor size: ${flatTokens.size}, expected >= ${expectedTokens * dim}"
         }
+        val hasMask = foregroundMaskGrid != null && foregroundMaskGrid.size >= patchCount
 
         val cls = l2NormalizeSlice(flatTokens, 0, dim)
         val patchPool = FloatArray(dim)
@@ -273,11 +280,19 @@ object EmbeddingMath {
         for (p in 0 until patchCount) {
             val pVec = l2NormalizeSlice(flatTokens, (patchOffset + p) * dim, dim)
             val clsAlign = max(0.05f, dotProduct(pVec, cls))
-            val spatialPrior = centerPrior(gridSize, p)
-            val w = spatialPrior * clsAlign * clsAlign
-            weightSum += w
-            for (d in 0 until dim) {
-                patchPool[d] += pVec[d] * w
+            val maskW = if (hasMask) {
+                val m = foregroundMaskGrid!![p]
+                if (m < 0.16f) 0f else m
+            } else {
+                1f
+            }
+            val spatialPrior = if (hasMask) 1f else centerPrior(gridSize, p)
+            val w = maskW * spatialPrior * clsAlign * clsAlign
+            if (w > 0f) {
+                weightSum += w
+                for (d in 0 until dim) {
+                    patchPool[d] += pVec[d] * w
+                }
             }
             if (allPatchNorms != null && clsAligns != null) {
                 allPatchNorms[p] = pVec
@@ -286,8 +301,9 @@ object EmbeddingMath {
         }
         val patchSummary = if (weightSum > 1e-9f) l2Normalize(patchPool) else cls
 
-        val clsScale = sqrt(0.60f)
-        val patchScale = sqrt(0.40f)
+        // When background was physically erased, weight masked foreground patches slightly higher than CLS
+        val clsScale = sqrt(if (hasMask) 0.45f else 0.60f)
+        val patchScale = sqrt(if (hasMask) 0.55f else 0.40f)
         val global = FloatArray(dim * 2)
         for (d in 0 until dim) {
             global[d] = cls[d] * clsScale
@@ -305,15 +321,19 @@ object EmbeddingMath {
             val c46End = (gridSize - c46Start).coerceIn(c46Start + 2, gridSize)
             fun poolBox(r0: Int, r1: Int, c0: Int, c1: Int): FloatArray {
                 val acc = FloatArray(dim)
+                var boxW = 0f
                 for (r in r0 until r1) {
                     for (c in c0 until c1) {
                         val idx = r * gridSize + c
+                        val mw = if (hasMask) foregroundMaskGrid!![idx] else 1f
+                        if (hasMask && mw < 0.16f) continue
                         val vec = allPatchNorms[idx]
-                        val w = max(0.1f, clsAligns[idx])
+                        val w = mw * max(0.1f, clsAligns[idx])
+                        boxW += w
                         for (d in 0 until dim) acc[d] += vec[d] * w
                     }
                 }
-                return l2Normalize(acc)
+                return if (boxW > 1e-6f) l2Normalize(acc) else patchSummary
             }
             listOf(
                 poolBox(0, gridSize, 0, bandEnd),            // Left half
@@ -328,20 +348,32 @@ object EmbeddingMath {
         }
 
         val localSet = if (buildLocalPatches && allPatchNorms != null && clsAligns != null) {
-            val fgScores = computeForegroundScoresGrid(
-                patches = allPatchNorms,
-                clsAligns = clsAligns,
-                gridSize = gridSize,
-                dim = dim,
-                useBorderContrast = !isManuallyCropped
-            )
-            if (foregroundOnlyForQuery) {
-                val keepCount = if (isManuallyCropped) min(patchCount, 96) else min(patchCount, 76)
+            val fgScores = if (hasMask) {
+                FloatArray(patchCount) { p ->
+                    val m = foregroundMaskGrid!![p]
+                    if (m < 0.18f) 0f else m * max(0.15f, clsAligns[p])
+                }
+            } else {
+                computeForegroundScoresGrid(
+                    patches = allPatchNorms,
+                    clsAligns = clsAligns,
+                    gridSize = gridSize,
+                    dim = dim,
+                    useBorderContrast = !isManuallyCropped
+                )
+            }
+            if (foregroundOnlyForQuery || hasMask) {
+                val keepCount = when {
+                    hasMask && !foregroundOnlyForQuery -> min(patchCount, 180)
+                    isManuallyCropped || hasMask -> min(patchCount, 112)
+                    else -> min(patchCount, 76)
+                }
                 val rankedIdx = (0 until patchCount).sortedByDescending { fgScores[it] }
                 val peak = max(1e-6f, fgScores[rankedIdx[0]])
+                val minRatio = if (hasMask) 0.18f else 0.26f
                 val selected = rankedIdx
                     .take(keepCount)
-                    .filter { fgScores[it] >= peak * 0.26f }
+                    .filter { fgScores[it] > 0f && fgScores[it] >= peak * minRatio }
                     .ifEmpty { rankedIdx.take(min(patchCount, 48)) }
 
                 val outPatches = Array(selected.size) { k -> allPatchNorms[selected[k]] }
@@ -737,31 +769,58 @@ object EmbeddingMath {
     }
 
     /**
-     * Stage-2 / Stage-3 score fusion with Appearance/Shape as the #1 primary benchmark.
+     * Stage-2 / Stage-3 score fusion with Pure Product Appearance & Silhouette as #1 benchmark.
+     * In `SHAPE` mode, color weight is strictly 0% — 100% foreground cutout structure + silhouette!
      */
     fun fuseRerankedScore(
         semanticScore: Float,
         localPatchScore: Float,
         colorScore: Float,
         hasColor: Boolean,
-        mode: SearchMode
+        mode: SearchMode,
+        shapeScore: Float = -1f
     ): Float {
-        if (!hasColor) {
-            val wSem = if (mode == SearchMode.SHAPE) 0.36f else 0.44f
-            return (semanticScore * wSem + localPatchScore * (1f - wSem)).coerceIn(0f, 1f)
+        val hasShape = shapeScore >= 0f
+        if (mode == SearchMode.SHAPE || !hasColor) {
+            val base = if (hasShape) {
+                0.28f * semanticScore + 0.52f * localPatchScore + 0.20f * shapeScore
+            } else {
+                0.34f * semanticScore + 0.66f * localPatchScore
+            }
+            return base.coerceIn(0f, 1f)
         }
         return when (mode) {
-            SearchMode.SHAPE -> (0.34f * semanticScore + 0.61f * localPatchScore + 0.05f * colorScore)
-            SearchMode.BALANCED -> (0.36f * semanticScore + 0.49f * localPatchScore + 0.15f * colorScore)
-            SearchMode.COLOR -> (0.28f * semanticScore + 0.34f * localPatchScore + 0.38f * colorScore)
+            SearchMode.SHAPE -> if (hasShape) {
+                0.28f * semanticScore + 0.52f * localPatchScore + 0.20f * shapeScore
+            } else {
+                0.34f * semanticScore + 0.66f * localPatchScore
+            }
+            SearchMode.BALANCED -> if (hasShape) {
+                0.30f * semanticScore + 0.44f * localPatchScore + 0.14f * shapeScore + 0.12f * colorScore
+            } else {
+                0.36f * semanticScore + 0.52f * localPatchScore + 0.12f * colorScore
+            }
+            SearchMode.COLOR -> if (hasShape) {
+                0.24f * semanticScore + 0.30f * localPatchScore + 0.10f * shapeScore + 0.36f * colorScore
+            } else {
+                0.28f * semanticScore + 0.36f * localPatchScore + 0.36f * colorScore
+            }
         }.coerceIn(0f, 1f)
     }
 
     /**
-     * Pure-Kotlin center-weighted 48-bin HSV histogram (24 Hue + 12 Sat + 12 Val).
+     * Pure-Kotlin 48-bin HSV histogram (24 Hue + 12 Sat + 12 Val).
+     * When [foregroundMask] (`width * height`) is provided, strictly samples ONLY pixels inside
+     * the product silhouette (`mask >= 0.35`) so room walls/floors never pollute product color!
      */
-    fun computeHsvHistogram(argbPixels: IntArray, width: Int, height: Int): FloatArray {
+    fun computeHsvHistogram(
+        argbPixels: IntArray,
+        width: Int,
+        height: Int,
+        foregroundMask: FloatArray? = null
+    ): FloatArray {
         if (argbPixels.isEmpty() || width <= 0 || height <= 0) return FloatArray(COLOR_HIST_SIZE)
+        val hasMask = foregroundMask != null && foregroundMask.size >= width * height
         val hist = FloatArray(COLOR_HIST_SIZE)
         val step = max(1, min(width, height) / 48)
         val xMin = (width * 0.2f).toInt()
@@ -776,6 +835,11 @@ object EmbeddingMath {
             while (x < width) {
                 val idx = rowOffset + x
                 if (idx >= argbPixels.size) break
+                val maskVal = if (hasMask) foregroundMask!![idx] else 1f
+                if (hasMask && maskVal < 0.35f) {
+                    x += step
+                    continue
+                }
                 val px = argbPixels[idx]
                 val r = ((px ushr 16) and 0xFF) / 255f
                 val g = ((px ushr 8) and 0xFF) / 255f
@@ -1025,24 +1089,30 @@ object EmbeddingMath {
     }
 
     /**
-     * Fuses DINOv3 structural/geometric similarity with SigLIP 2 cross-domain semantic similarity.
-     * Rewards agreement between both encoders while letting SigLIP 2 rescue warm-lit/angled real photos.
+     * Fuses DINOv3 cutout structural similarity with SigLIP 2 cutout cross-domain semantic similarity.
+     * In `SHAPE` mode, prioritizes DINOv3's fine structural geometry (0.60 vs 0.34).
      */
-    fun fuseDualBackboneScore(dinoSem: Float, siglipScore: Float): Float {
+    fun fuseDualBackboneScore(
+        dinoSem: Float,
+        siglipScore: Float,
+        mode: SearchMode = SearchMode.SHAPE
+    ): Float {
         if (siglipScore < 0f) return dinoSem.coerceIn(0f, 1f)
-        val base = 0.50f * dinoSem + 0.44f * siglipScore + 0.06f * min(dinoSem, siglipScore)
-        // If either encoder sees a very strong cross-domain or geometric lock, avoid suppressing it
-        val strongRescue = max(dinoSem, siglipScore) * 0.92f
+        val base = if (mode == SearchMode.SHAPE) {
+            0.60f * dinoSem + 0.34f * siglipScore + 0.06f * min(dinoSem, siglipScore)
+        } else {
+            0.52f * dinoSem + 0.42f * siglipScore + 0.06f * min(dinoSem, siglipScore)
+        }
+        val strongRescue = max(dinoSem, siglipScore) * 0.90f
         return max(base, strongRescue).coerceIn(0f, 1f)
     }
 
     /**
-     * Dual-Backbone (DINOv3 + SigLIP 2), Multi-Region, Adaptive Mean-Centered Stage-1 ranking:
-     * - Adaptive Cross-Domain Mean Centering: cancels showroom background bias for in-domain queries
-     *   while softening alpha for white-bg studio queries so real-photo recall is NEVER penalized;
-     * - Scores all DINOv3 query views against full-frame, real cropped 768-d sub-regions, and 6 spatial
-     *   patch sub-regions (Left/Right/Top/Bottom/Center-64%/Center-46%);
-     * - Fuses Google SigLIP 2 cross-domain semantic similarity (studio <-> cluttered real phone photo).
+     * Cutout-First, Pure-Shape-Priority Stage-1 ranking:
+     * - Scores background-erased DINOv3 product cutouts + 6 masked spatial zones + SigLIP 2 cutouts;
+     * - Explicitly fuses the 144-d Pure Silhouette + Masked Edge-HOG + Solidity Shape Signature
+     *   (100% environment-blind and 100% color-blind!) with gentle damping when outer silhouettes
+     *   strongly disagree (e.g., tall chair vs wide sofa).
      */
     fun rankTopK(
         query: FloatArray,
@@ -1055,6 +1125,7 @@ object EmbeddingMath {
         queryPatchSummary384: FloatArray = FloatArray(0),
         extraQueryPatchSummaries384: List<FloatArray> = emptyList(),
         querySiglipVectors: List<FloatArray> = emptyList(),
+        queryShapeSignatures: List<FloatArray> = emptyList(),
         galleryMean: FloatArray? = null,
         mode: SearchMode = SearchMode.SHAPE,
         excludeMediaIds: Set<Long> = emptySet()
@@ -1071,7 +1142,6 @@ object EmbeddingMath {
         for (extra in extraQueryVectors) {
             if (extra.size == query.size) rawViews.add(l2Normalize(extra))
         }
-        // Adaptive alpha per query view: cross-domain white-bg query has lower alignment to showroom mean
         val adaptiveAlphas = FloatArray(rawViews.size) { i ->
             if (!useMean) 0f else {
                 val align = dotProduct(rawViews[i], meanUnit).coerceIn(0f, 1f)
@@ -1094,6 +1164,9 @@ object EmbeddingMath {
         val qSiglipNorms = querySiglipVectors
             .filter { it.size == SIGLIP_DIM }
             .map { l2Normalize(it) }
+        val qShapeNorms = queryShapeSignatures
+            .filter { it.size == SHAPE_SIG_DIM }
+            .map { l2Normalize(it) }
         val qColorNorm = if (queryColor.isNotEmpty()) l2Normalize(queryColor) else FloatArray(0)
         val matches = ArrayList<SearchMatch>(candidates.size)
 
@@ -1101,7 +1174,7 @@ object EmbeddingMath {
             if (item.mediaId in excludeMediaIds) continue
             if (item.embedding.size != query.size) continue
 
-            // 1) Global full-frame DINOv3 match (never worse than raw cosine for cross-domain studio->real pairs)
+            // 1) Primary background-erased DINOv3 cutout match
             val candCentered = if (useMean) applySoftMeanCentering(item.embedding, galleryMean, alpha = candCenterAlpha) else item.embedding
             var bestGlobal = 0f
             for (i in rawViews.indices) {
@@ -1111,7 +1184,7 @@ object EmbeddingMath {
                 if (blended > bestGlobal) bestGlobal = blended
             }
 
-            // 2) Real cropped 768-d sub-regions (subject crop + Left/Right showroom halves)
+            // 2) Background-erased 768-d sub-object cutouts (Left/Right masked halves for wide rooms)
             var bestSub768 = 0f
             for (reg in item.regions.regions768) {
                 if (reg.size != query.size) continue
@@ -1124,7 +1197,7 @@ object EmbeddingMath {
                 }
             }
 
-            // 3) Free 6-zone spatial patch sub-regions (384-d Left/Right/Top/Bottom/Center-64%/Center-46%)
+            // 3) Free 6-zone masked spatial patch sub-regions
             var bestPatchSub = 0f
             if (qPatchNorms.isNotEmpty()) {
                 for (sub in item.regions.patchSubs384) {
@@ -1138,7 +1211,7 @@ object EmbeddingMath {
 
             val dinoSem = max(max(bestGlobal, bestSub768), bestPatchSub * 0.95f).coerceIn(0f, 1f)
 
-            // 4) Google SigLIP 2 cross-domain semantic score (full-frame & cropped subject)
+            // 4) Background-erased Google SigLIP 2 cross-domain score
             var siglipScore = -1f
             if (qSiglipNorms.isNotEmpty() && item.siglipVectors.isNotEmpty()) {
                 var bestSigRaw = 0f
@@ -1152,10 +1225,40 @@ object EmbeddingMath {
                 siglipScore = calibrateSiglipScore(bestSigRaw)
             }
 
-            val sem = fuseDualBackboneScore(dinoSem, siglipScore)
+            // 5) Pure 144-d Silhouette + Masked Edge-HOG + Solidity Shape Signature (0% environment, 0% color!)
+            var shapeScore = -1f
+            if (qShapeNorms.isNotEmpty() && item.shapeSignatures.isNotEmpty()) {
+                var bestShape = 0f
+                for (cs in item.shapeSignatures) {
+                    if (cs.size != SHAPE_SIG_DIM) continue
+                    for (qs in qShapeNorms) {
+                        val s = dotProduct(qs, cs).coerceIn(0f, 1f)
+                        if (s > bestShape) bestShape = s
+                    }
+                }
+                shapeScore = bestShape
+            }
+
+            val visualSem = fuseDualBackboneScore(dinoSem, siglipScore, mode = mode)
+            val sem = if (shapeScore >= 0f) {
+                val shapeW = when (mode) {
+                    SearchMode.SHAPE -> 0.26f
+                    SearchMode.BALANCED -> 0.18f
+                    SearchMode.COLOR -> 0.12f
+                }
+                var fused = ((1f - shapeW) * visualSem + shapeW * shapeScore).coerceIn(0f, 1f)
+                // Gently damp severe silhouette mismatches (e.g. tall chair vs wide low sofa) in SHAPE mode
+                if (mode == SearchMode.SHAPE && shapeScore < 0.45f) {
+                    fused *= (0.78f + 0.22f * (shapeScore / 0.45f))
+                }
+                fused.coerceIn(0f, 1f)
+            } else {
+                visualSem
+            }
+
             val hasColor = qColorNorm.isNotEmpty() && item.colorHist.size == qColorNorm.size
             val col = if (hasColor) cosineSimilarity(qColorNorm, item.colorHist).coerceIn(0f, 1f) else 0f
-            val finalScore = if (hasColor) {
+            val finalScore = if (hasColor && mode.colorWeight > 0f) {
                 (sem * mode.semanticWeight + col * mode.colorWeight).coerceIn(0f, 1f)
             } else {
                 sem
@@ -1167,6 +1270,7 @@ object EmbeddingMath {
                         score = finalScore,
                         semanticScore = sem,
                         siglipScore = siglipScore,
+                        shapeScore = shapeScore,
                         colorScore = col
                     )
                 )

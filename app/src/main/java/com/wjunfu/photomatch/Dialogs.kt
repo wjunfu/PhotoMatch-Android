@@ -578,6 +578,7 @@ fun MatchPreviewDialog(
     val pct = (match.score * 100f).roundToInt().coerceIn(0, 100)
     val semPct = (match.semanticScore * 100f).roundToInt().coerceIn(0, 100)
     val sigPct = if (match.siglipScore >= 0f) (match.siglipScore * 100f).roundToInt().coerceIn(0, 100) else -1
+    val shapePct = if (match.shapeScore >= 0f) (match.shapeScore * 100f).roundToInt().coerceIn(0, 100) else -1
     val colPct = (match.colorScore * 100f).roundToInt().coerceIn(0, 100)
     val locPct = if (match.localScore >= 0f) (match.localScore * 100f).roundToInt().coerceIn(0, 100) else -1
     val geoPct = if (match.geometryScore >= 0f) (match.geometryScore * 100f).roundToInt().coerceIn(0, 100) else -1
@@ -609,12 +610,13 @@ fun MatchPreviewDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.height(2.dp))
+                        val shapeSuffix = if (shapePct >= 0) " · 轮廓 $shapePct%" else ""
                         val sigSuffix = if (sigPct >= 0) " · 跨画风 $sigPct%" else ""
                         val detailLine = when {
-                            zoomPct >= 0 && locPct >= 0 -> "外形 $locPct% · 贴脸 $zoomPct%$sigSuffix"
-                            locPct >= 0 && geoPct >= 0 -> "外形 $locPct% · 结构 $geoPct%$sigSuffix"
-                            locPct >= 0 -> "外形 $locPct% · 综合 $semPct%$sigSuffix"
-                            else -> "综合 $semPct%$sigSuffix · 色彩 $colPct%"
+                            zoomPct >= 0 && locPct >= 0 -> "外形 $locPct%$shapeSuffix · 贴脸 $zoomPct%"
+                            locPct >= 0 && geoPct >= 0 -> "外形 $locPct%$shapeSuffix · 结构 $geoPct%"
+                            locPct >= 0 -> "外形 $locPct%$shapeSuffix$sigSuffix"
+                            else -> "外形 $semPct%$shapeSuffix$sigSuffix"
                         }
                         Text(
                             text = detailLine,

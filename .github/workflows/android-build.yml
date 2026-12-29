@@ -52,10 +52,12 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/photomatch-release.jks" >> "$GITHUB_ENV"
           fi
 
-      - name: Download Meta DINOv3 + Google SigLIP 2 INT8 + PaddleOCR PP-OCRv5 Mobile ONNX models
+      - name: Download Silueta Cutout + Meta DINOv3 + Google SigLIP 2 INT8 + PP-OCRv5 ONNX models
         run: |
           rm -rf app/src/main/assets
-          mkdir -p app/src/main/assets/dinov3 app/src/main/assets/siglip2 app/src/main/assets/ocr
+          mkdir -p app/src/main/assets/cutout app/src/main/assets/dinov3 app/src/main/assets/siglip2 app/src/main/assets/ocr
+          curl -fL "https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx" \
+            -o app/src/main/assets/cutout/silueta.onnx
           curl -fL "https://huggingface.co/onnx-community/dinov3-vits16-pretrain-lvd1689m-ONNX/resolve/main/onnx/model_quantized.onnx" \
             -o app/src/main/assets/dinov3/model_quantized.onnx
           curl -fL "https://huggingface.co/onnx-community/dinov3-vits16-pretrain-lvd1689m-ONNX/resolve/main/onnx/model_quantized.onnx_data" \
@@ -68,8 +70,9 @@ jobs:
             -o app/src/main/assets/ocr/ppocrv5_rec.onnx
           curl -fL "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt" \
             -o app/src/main/assets/ocr/ppocrv5_dict.txt
-          ls -lh app/src/main/assets/dinov3/ app/src/main/assets/siglip2/ app/src/main/assets/ocr/
-          printf "%s\n%s\n%s\n%s\n%s\n%s\n" \
+          ls -lh app/src/main/assets/cutout/ app/src/main/assets/dinov3/ app/src/main/assets/siglip2/ app/src/main/assets/ocr/
+          printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n" \
+            "75da6c8d2f8096ec743d071951be73b4a8bc7b3e51d9a6625d63644f90ffeedb  app/src/main/assets/cutout/silueta.onnx" \
             "7686e8c849202c4fdd67d1cd336449c29bdddbcca535d765d3014f50d04d516d  app/src/main/assets/dinov3/model_quantized.onnx" \
             "51572f7fc3c272eb574a70509ea1eeb7e674e5ca2cd96fec1632edb38983d529  app/src/main/assets/dinov3/model_quantized.onnx_data" \
             "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70  app/src/main/assets/siglip2/vision_model_int8.onnx" \
@@ -107,22 +110,19 @@ jobs:
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
           read -r -d '' NOTES <<'EOF_NOTES' || true
-          ### v3.0.0 满血三合一架构大升级：本地双核实拍引擎 × AI 十六宫格终审 × 全网找款聚合台
-          - **离线双核 AI 实拍搜图大跃升（`DINOv3 + Google SigLIP 2`）**：
-            - 新增 Google `SigLIP 2 Base-16 INT8` 跨画风视觉内核，与 `DINOv3` 融合打分，专治「精修白底网图 ↔ 展厅暗黄/45° 侧拍手机实拍图」漏搜难题
-            - 修复 4:3 横拍居中产品建档盲区：每张照片同时建立「全图 + 6 空间子区（含正中 64%/46%）+ 前景主体特写 + 宽图左右半幅」多维索引
-            - 进模型前自动执行**展厅暖光白平衡与暗部对比度拉平**，精排池从 Top-28 翻倍扩容至 **Top-52** 并升级 **MNN 双向互近邻 + 抗背景枢纽抑制**
-          - **新增一键「AI 十六宫格视觉终审」**：
-            - 将查询图与本地初筛 Top-16 自动拼成带 `#1~#16` 编号的高清对比拼图，**只发 1 次免费视觉大模型请求**（支持国内直连永久免费智谱 `GLM-4V-Flash` / 免绑卡免费 `Gemini 2.5 Flash`，独立保存不干扰扫描王的 AMD 免费模型），像资深买手一样无视灯光与杂乱背景，直接把同款实拍图拎至第 1 名并附结构比对理由
-          - **新增「全网找款聚合台」（移植开源 Chrome 识图插件机制，0 API 费用）**：
-            - 拍图/选图先用本地 AI 自动裁出干净单品主体，一屏聚合 **1688 · 淘宝 · 拼多多/AiPrice 聚合 · Google Lens · Yandex（俄区 Ozon/欧洲原图）· Bing · Wildberries**
-            - 持久化保留你的网页登录态，切标签自动注入单品图，并支持「静默喂图兜底」「存相册一键转本机 1688/淘宝/拼多多 App」与「AI 生成中/英/俄（Ozon）找款关键词」
-          - **升级说明**：因离线引擎升级为双核 `DINOv3 + SigLIP 2`（`DB_VERSION = 5`），首次打开会自动提示重建一次高精度双核索引，之后新增照片继续增量秒扫。
+          ### v3.1.0 离线搜图架构重构：先 AI 抠图彻底抹除房间环境 → 纯产品外形第一要素精准搜！
+          - **根治“拿环境/展厅背景当第一要素”的核心问题**：
+            - 内置离线像素级产品抠图模型 **`Silueta`（320×320 INT8 U2-Net ONNX）**：建档、搜图与二/三阶精排前，**物理抹除所有墙面、地砖、灯光、窗帘与展厅杂物**，统一合成到中性棚拍底色，紧贴产品轮廓裁出纯单品；
+            - `DINOv3` 与 `Google SigLIP 2` 双核特征**全部只在抠除背景后的纯产品主体上提取**，并加入 `foregroundMaskGrid` 掩码过滤，让空背景 Patch 贡献严格为 **0**，彻底杜绝「同展厅不同款家具」反超「不同环境同款家具」！
+          - **新增 144 维「纯产品轮廓 + 掩码边缘结构 HOG + 实心度」形状指纹**：
+            - **100% 不看环境、100% 不看颜色**，专门锁死外轮廓比例（宽低沙发 vs 高窄餐椅）、扶手/靠背曲线、桌腿/底座实心度与内部折边结构；
+            - **「外形优先」模式色彩权重严格降为 0%**（同款不同色稳排第一），而「同色同款」模式的色彩直方图也升级为**仅采样产品轮廓内像素**，再也不受墙面地板颜色干扰！
+          - **升级说明**：因建档底层升级为去背景纯外形双核 + 轮廓指纹（`DB_VERSION = 6`），更新后首次打开会自动提示重建一次纯外形索引，建完即可享受不受环境干扰的精准搜图体验。
           EOF_NOTES
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" "$APK_NAME" SHA256.txt --repo "$GITHUB_REPOSITORY" \
-              --title "${TAG} 双核离线实拍搜图 × AI 十六宫格终审 × 国内外全网找款聚合台" \
+              --title "${TAG} AI 离线抠图去背景 · 纯产品外形精准搜图架构重构" \
               --notes "$NOTES"
           fi

@@ -54,7 +54,8 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                 embedding BLOB NOT NULL,
                 color_hist BLOB NOT NULL,
                 regions BLOB NOT NULL,
-                siglip_embedding BLOB NOT NULL
+                siglip_embedding BLOB NOT NULL,
+                shape_sig BLOB NOT NULL
             )
             """.trimIndent()
         )
@@ -102,6 +103,7 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                     put("color_hist", EmbeddingMath.toByteArray(item.colorHist))
                     put("regions", EmbeddingMath.packRegions(item.regions))
                     put("siglip_embedding", EmbeddingMath.packFloatListInt8(item.siglipVectors))
+                    put("shape_sig", EmbeddingMath.packFloatListInt8(item.shapeSignatures, EmbeddingMath.SHAPE_SIG_DIM))
                 }
                 db.insertWithOnConflict("photos", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -160,7 +162,7 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     private fun loadAllFromDisk(): List<IndexedPhoto> {
         val list = ArrayList<IndexedPhoto>()
         readableDatabase.rawQuery(
-            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist, regions, siglip_embedding FROM photos",
+            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist, regions, siglip_embedding, shape_sig FROM photos",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -175,7 +177,8 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                         embedding = EmbeddingMath.fromByteArray(c.getBlob(6)),
                         colorHist = EmbeddingMath.fromByteArray(c.getBlob(7)),
                         regions = EmbeddingMath.unpackRegions(c.getBlob(8)),
-                        siglipVectors = EmbeddingMath.unpackFloatListInt8(c.getBlob(9))
+                        siglipVectors = EmbeddingMath.unpackFloatListInt8(c.getBlob(9)),
+                        shapeSignatures = EmbeddingMath.unpackFloatListInt8(c.getBlob(10), EmbeddingMath.SHAPE_SIG_DIM)
                     )
                 )
             }
@@ -211,7 +214,7 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         }
         val list = ArrayList<IndexedPhoto>(limit)
         readableDatabase.rawQuery(
-            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist, regions, siglip_embedding FROM photos ORDER BY date_modified DESC LIMIT ?",
+            "SELECT media_id, uri, display_name, bucket_name, relative_path, date_modified, embedding, color_hist, regions, siglip_embedding, shape_sig FROM photos ORDER BY date_modified DESC LIMIT ?",
             arrayOf(limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
@@ -226,7 +229,8 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
                         embedding = EmbeddingMath.fromByteArray(c.getBlob(6)),
                         colorHist = EmbeddingMath.fromByteArray(c.getBlob(7)),
                         regions = EmbeddingMath.unpackRegions(c.getBlob(8)),
-                        siglipVectors = EmbeddingMath.unpackFloatListInt8(c.getBlob(9))
+                        siglipVectors = EmbeddingMath.unpackFloatListInt8(c.getBlob(9)),
+                        shapeSignatures = EmbeddingMath.unpackFloatListInt8(c.getBlob(10), EmbeddingMath.SHAPE_SIG_DIM)
                     )
                 )
             }
@@ -248,6 +252,6 @@ class PhotoIndexDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     companion object {
         private const val DB_NAME = "photomatch_index.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
     }
 }

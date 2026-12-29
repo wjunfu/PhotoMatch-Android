@@ -40,6 +40,7 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
     private var session: OrtSession? = null
     private var siglipSession: OrtSession? = null
     private var siglipUnavailable: Boolean = false
+    private val cutoutEngine = ForegroundCutoutEngine(context)
 
     @Synchronized
     private fun getOrCreateSession(): Pair<OrtEnvironment, OrtSession> {
@@ -143,7 +144,10 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
         val targetRect = when {
             !manualCrop.isFullFrame() -> manualCrop.normalized()
             autoDetectedBox != null -> autoDetectedBox.normalized()
-            else -> null
+            else -> {
+                val mask = cutoutEngine.predictMask320(decoded)
+                mask?.let { ProductShapeMath.computeMaskBounds(it, ForegroundCutoutEngine.INPUT_SIZE, ForegroundCutoutEngine.INPUT_SIZE)?.first }
+            }
         }
         val subjectBmp = if (targetRect != null) cropBitmap(decoded, targetRect) else decoded
         return try {
@@ -162,18 +166,95 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
     }
 
     /**
-     * Dual-Backbone Blind-Spot-Free Multi-Region Gallery Indexing:
-     * 1) Photometric normalization (removes warm showroom yellow cast & dim shadows before vision encoders)
-     * 2) Pass 1 DINOv3 (224x224): extracts 768-d global vector, 48-d true-color HSV histogram, AND
-     *    6 free spatial sub-region 384-d descriptors (Left/Right/Top/Bottom/Center-64%/Center-46%).
-     * 3) Real Sub-Crop Passes (fixes 4:3 centered furniture blind spot!):
-     *    - Always runs foreground subject detection on EVERY photo (including 4:3 landscape!);
-     *    - Wide landscape (w/h >= 1.25): ALSO indexes Left-62% and Right-62% halves;
-     *    - Tall portrait (h/w >= 1.25) with no detected box: indexes center-lower 68% product zone.
-     * 4) Dual-Backbone SigLIP 2 (224x224, 768-d): extracts full-frame + optional cropped-subject
-     *    cross-domain embeddings to bridge studio white-bg renders <-> cluttered mobile phone photos!
+     * Zero-Environment Cutout-First Gallery Indexing:
+     * 1) Runs offline AI product cutout (`Silueta` 320x320 INT8) to physically erase showroom walls,
+     *    floors, lights, and background clutter onto uniform `#F2F2F2` neutral backdrop!
+     * 2) Extracts Primary DINOv3 (mask-only pooling!), Primary SigLIP 2, Foreground-Only HSV Color,
+     *    and 144-d Pure Silhouette + Masked Edge-HOG Shape Signature strictly on the isolated product!
+     * 3) For wide multi-furniture showroom photos (w/h >= 1.25), reuses the SAME 320x320 mask
+     *    (zero extra cutout cost!) to also index background-erased Left-60% and Right-60% cutouts!
      */
     fun extractIndexingFeatures(bitmap: Bitmap): PhotoFeatures? {
+        val cutout = cutoutEngine.isolateProduct(bitmap, maxCutoutEdge = 448)
+        if (cutout != null) {
+            return try {
+                extractCutoutIndexingFeatures(bitmap, cutout)
+            } finally {
+                cutout.isolatedBitmap.recycle()
+            }
+        }
+        return extractFallbackIndexingFeatures(bitmap)
+    }
+
+    private fun extractCutoutIndexingFeatures(origBitmap: Bitmap, cutout: ProductCutoutResult): PhotoFeatures? {
+        val iso = cutout.isolatedBitmap
+        val prepared = prepareDinoBitmap(iso, targetSize = INDEX_INPUT_SIZE, forceLetterbox = true, useStudioBg = true)
+        return try {
+            val rawPixels = IntArray(INDEX_INPUT_SIZE * INDEX_INPUT_SIZE)
+            prepared.getPixels(rawPixels, 0, INDEX_INPUT_SIZE, 0, 0, INDEX_INPUT_SIZE, INDEX_INPUT_SIZE)
+            val mask224 = ProductShapeMath.downsampleMaskToPatchGrid(cutout.cropMask128, ProductShapeMath.SHAPE_GRID, INDEX_INPUT_SIZE)
+            val colorHist = EmbeddingMath.computeHsvHistogram(rawPixels, INDEX_INPUT_SIZE, INDEX_INPUT_SIZE, foregroundMask = mask224)
+            val normPixels = EmbeddingMath.normalizeRealPhotoLighting(rawPixels)
+
+            val maskGrid14 = ProductShapeMath.downsampleMaskToPatchGrid(cutout.cropMask128, ProductShapeMath.SHAPE_GRID, INDEX_GRID)
+            val rawTokens = runDinoInference(normPixels, INDEX_INPUT_SIZE) ?: return null
+            val extracted = EmbeddingMath.extractDinoV3Features(
+                flatTokens = rawTokens,
+                gridSize = INDEX_GRID,
+                buildSubRegions = true,
+                buildLocalPatches = false,
+                foregroundMaskGrid = maskGrid14
+            )
+
+            val regions768 = ArrayList<FloatArray>(3)
+            val siglipVecs = ArrayList<FloatArray>(3)
+            val shapeSigs = ArrayList<FloatArray>(3)
+
+            // Primary cutout SigLIP 2 & 144-d pure shape signature (0% environment!)
+            extractSiglipFromBitmap(iso, rect = null, flipHorizontal = false, useStudioBg = true)?.let { siglipVecs.add(it) }
+            computeShapeSignatureFromIsolated(iso, cutout.cropMask128, flipHorizontal = false)?.let { shapeSigs.add(it) }
+
+            // Wide showroom photo with multiple items: split existing mask into Left-60% and Right-60% background-erased cutouts!
+            val ratio = max(1, origBitmap.width).toFloat() / max(1, origBitmap.height).toFloat()
+            if (ratio >= 1.25f) {
+                for ((c0, c1) in listOf(0f to 0.60f, 0.40f to 1f)) {
+                    val subCut = cutoutEngine.isolateProduct(
+                        bitmap = origBitmap,
+                        existingMask320 = cutout.mask320,
+                        colStartFrac = c0,
+                        colEndFrac = c1,
+                        maxCutoutEdge = 384
+                    ) ?: continue
+                    try {
+                        extractIsolatedDino768(subCut.isolatedBitmap, subCut.cropMask128)?.let { regions768.add(it) }
+                        extractSiglipFromBitmap(subCut.isolatedBitmap, rect = null, flipHorizontal = false, useStudioBg = true)?.let { siglipVecs.add(it) }
+                        computeShapeSignatureFromIsolated(subCut.isolatedBitmap, subCut.cropMask128, flipHorizontal = false)?.let { shapeSigs.add(it) }
+                    } finally {
+                        subCut.isolatedBitmap.recycle()
+                    }
+                }
+            }
+
+            PhotoFeatures(
+                semantic = extracted.global768,
+                colorHist = colorHist,
+                patchSummary384 = extracted.patchSummary384,
+                regions = PhotoRegions(
+                    regions768 = regions768,
+                    patchSubs384 = extracted.patchSubRegions384
+                ),
+                siglipVectors = siglipVecs,
+                shapeSignatures = shapeSigs,
+                didEraseBackground = true
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (prepared !== iso) prepared.recycle()
+        }
+    }
+
+    private fun extractFallbackIndexingFeatures(bitmap: Bitmap): PhotoFeatures? {
         val prepared = prepareDinoBitmap(bitmap, targetSize = INDEX_INPUT_SIZE, forceLetterbox = false)
         return try {
             val rawPixels = IntArray(INDEX_INPUT_SIZE * INDEX_INPUT_SIZE)
@@ -195,22 +276,16 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
             val h = max(1, bitmap.height).toFloat()
             val ratio = w / h
 
-            // Full-frame SigLIP 2 vector (letterboxed to preserve product proportions)
             extractSiglipFromBitmap(bitmap, rect = null)?.let { siglipVecs.add(it) }
-
-            // Always detect foreground subject box first (even for 4:3 landscape photos!)
             val autoBox = EmbeddingMath.detectForegroundSubjectBox(rawTokens, gridSize = INDEX_GRID)
             if (autoBox != null) {
                 extractSingleCrop768(bitmap, autoBox)?.let { regions768.add(it) }
                 extractSiglipFromBitmap(bitmap, rect = autoBox)?.let { siglipVecs.add(it) }
             }
-
             if (ratio >= 1.25f) {
-                // Wide showroom photo: ALSO index Left-62% and Right-62% independently
                 extractSingleCrop768(bitmap, NormalizedCropRect(0f, 0.04f, 0.62f, 0.96f))?.let { regions768.add(it) }
                 extractSingleCrop768(bitmap, NormalizedCropRect(0.38f, 0.04f, 1f, 0.96f))?.let { regions768.add(it) }
             } else if (autoBox == null && ratio <= 0.80f) {
-                // Portrait phone photo without distinct auto-box: index center-lower 68% product zone
                 val portraitRect = NormalizedCropRect(0.06f, 0.22f, 0.94f, 0.92f)
                 extractSingleCrop768(bitmap, portraitRect)?.let { regions768.add(it) }
                 extractSiglipFromBitmap(bitmap, rect = portraitRect)?.let { siglipVecs.add(it) }
@@ -224,12 +299,56 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
                     regions768 = regions768,
                     patchSubs384 = extracted.patchSubRegions384
                 ),
-                siglipVectors = siglipVecs
+                siglipVectors = siglipVecs,
+                didEraseBackground = false
             )
         } catch (_: Throwable) {
             null
         } finally {
             if (prepared !== bitmap) prepared.recycle()
+        }
+    }
+
+    private fun extractIsolatedDino768(isolatedBmp: Bitmap, cropMask128: FloatArray): FloatArray? {
+        val prepared = prepareDinoBitmap(isolatedBmp, targetSize = INDEX_INPUT_SIZE, forceLetterbox = true, useStudioBg = true)
+        return try {
+            val pixels = IntArray(INDEX_INPUT_SIZE * INDEX_INPUT_SIZE)
+            prepared.getPixels(pixels, 0, INDEX_INPUT_SIZE, 0, 0, INDEX_INPUT_SIZE, INDEX_INPUT_SIZE)
+            val normPixels = EmbeddingMath.normalizeRealPhotoLighting(pixels)
+            val rawTokens = runDinoInference(normPixels, INDEX_INPUT_SIZE) ?: return null
+            val mask14 = ProductShapeMath.downsampleMaskToPatchGrid(cropMask128, ProductShapeMath.SHAPE_GRID, INDEX_GRID)
+            EmbeddingMath.extractDinoV3Features(
+                flatTokens = rawTokens,
+                gridSize = INDEX_GRID,
+                buildSubRegions = false,
+                buildLocalPatches = false,
+                foregroundMaskGrid = mask14
+            ).global768
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (prepared !== isolatedBmp) prepared.recycle()
+        }
+    }
+
+    private fun computeShapeSignatureFromIsolated(
+        isolatedBmp: Bitmap,
+        cropMask128: FloatArray,
+        flipHorizontal: Boolean
+    ): FloatArray? {
+        val sz = ProductShapeMath.SHAPE_GRID
+        val prepared = prepareDinoBitmap(isolatedBmp, targetSize = sz, forceLetterbox = true, useStudioBg = true)
+        return try {
+            val rawPixels = IntArray(sz * sz)
+            prepared.getPixels(rawPixels, 0, sz, 0, 0, sz, sz)
+            val normPixels = EmbeddingMath.normalizeRealPhotoLighting(rawPixels)
+            val px = if (flipHorizontal) flipPixelsHorizontal(normPixels, sz, sz) else normPixels
+            val mk = if (flipHorizontal) ProductShapeMath.flipMaskHorizontal(cropMask128, sz) else cropMask128
+            ProductShapeMath.computeShapeSignature(px, mk, size = sz)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (prepared !== isolatedBmp) prepared.recycle()
         }
     }
 
@@ -258,10 +377,11 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
     private fun extractSiglipFromBitmap(
         src: Bitmap,
         rect: NormalizedCropRect? = null,
-        flipHorizontal: Boolean = false
+        flipHorizontal: Boolean = false,
+        useStudioBg: Boolean = false
     ): FloatArray? {
         val cropped = if (rect != null) cropBitmap(src, rect.normalized()) else src
-        val prepared = prepareDinoBitmap(cropped, targetSize = SIGLIP_INPUT_SIZE, forceLetterbox = true)
+        val prepared = prepareDinoBitmap(cropped, targetSize = SIGLIP_INPUT_SIZE, forceLetterbox = true, useStudioBg = useStudioBg)
         return try {
             val pixels = IntArray(SIGLIP_INPUT_SIZE * SIGLIP_INPUT_SIZE)
             prepared.getPixels(pixels, 0, SIGLIP_INPUT_SIZE, 0, 0, SIGLIP_INPUT_SIZE, SIGLIP_INPUT_SIZE)
@@ -297,6 +417,7 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
         val extraPatches = ArrayList<PatchSet>(base.extraLocalPatchSets)
         val extraPatchSums = ArrayList<FloatArray>(base.extraPatchSummaries384)
         val extraSigs = ArrayList<FloatArray>(base.siglipVectors)
+        val extraShapes = ArrayList<FloatArray>(base.shapeSignatures)
         for (extraUri in extraAngleUris.take(2)) {
             val extra = extractSingleQueryUri(extraUri, NormalizedCropRect()) ?: continue
             extraVecs.add(extra.semantic)
@@ -308,12 +429,14 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
             if (extra.patchSummary384.isNotEmpty()) extraPatchSums.add(extra.patchSummary384)
             extraPatchSums.addAll(extra.extraPatchSummaries384)
             extraSigs.addAll(extra.siglipVectors)
+            extraShapes.addAll(extra.shapeSignatures)
         }
         return base.copy(
             extraQueryVectors768 = extraVecs,
             extraLocalPatchSets = extraPatches,
             extraPatchSummaries384 = extraPatchSums,
-            siglipVectors = extraSigs
+            siglipVectors = extraSigs,
+            shapeSignatures = extraShapes
         )
     }
 
@@ -321,18 +444,107 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
         val isManuallyCropped = !cropRect.isFullFrame()
         val prepared = decodePreparedBitmap(uri, MAX_CROP_DECODE_EDGE) ?: return null
         return try {
-            if (isManuallyCropped) {
-                val cropped = cropBitmap(prepared, cropRect.normalized())
-                try {
-                    extractHighResQueryBitmap(cropped, forceLetterbox = true, isManuallyCropped = true)
-                } finally {
-                    if (cropped !== prepared) cropped.recycle()
+            val workingBmp = if (isManuallyCropped) cropBitmap(prepared, cropRect.normalized()) else prepared
+            try {
+                // Always run offline Silueta cutout FIRST so walls/floor/room lights are physically erased!
+                val cutout = cutoutEngine.isolateProduct(workingBmp, maxCutoutEdge = 560)
+                if (cutout != null) {
+                    try {
+                        extractCutoutQueryFeatures(cutout, autoBox = if (isManuallyCropped) null else cutout.subjectBox)
+                    } finally {
+                        cutout.isolatedBitmap.recycle()
+                    }
+                } else if (isManuallyCropped) {
+                    extractHighResQueryBitmap(workingBmp, forceLetterbox = true, isManuallyCropped = true)
+                } else {
+                    extractFullFrameQueryWithAutoSubject(workingBmp)
                 }
-            } else {
-                extractFullFrameQueryWithAutoSubject(prepared)
+            } finally {
+                if (workingBmp !== prepared) workingBmp.recycle()
             }
         } finally {
             prepared.recycle()
+        }
+    }
+
+    /**
+     * Zero-Environment High-Res Query Extraction on the Silueta background-erased product cutout:
+     * - 256x256 (16x16) mask-only DINOv3 (+ Flip-TTA) where background patches are strictly zeroed out
+     * - Cutout-only SigLIP 2 (+ Flip-TTA)
+     * - 144-d Pure Silhouette + Masked Edge-HOG + Solidity Shape Signature (+ Flip-TTA)
+     * - Foreground-only HSV histogram (zero wall/floor color leakage!)
+     */
+    private fun extractCutoutQueryFeatures(
+        cutout: ProductCutoutResult,
+        autoBox: NormalizedCropRect?
+    ): PhotoFeatures? {
+        val iso = cutout.isolatedBitmap
+        val prepared = prepareDinoBitmap(iso, targetSize = RERANK_INPUT_SIZE, forceLetterbox = true, useStudioBg = true)
+        return try {
+            val rawPixels = IntArray(RERANK_INPUT_SIZE * RERANK_INPUT_SIZE)
+            prepared.getPixels(rawPixels, 0, RERANK_INPUT_SIZE, 0, 0, RERANK_INPUT_SIZE, RERANK_INPUT_SIZE)
+            val mask256 = ProductShapeMath.downsampleMaskToPatchGrid(cutout.cropMask128, ProductShapeMath.SHAPE_GRID, RERANK_INPUT_SIZE)
+            val colorHist = EmbeddingMath.computeHsvHistogram(rawPixels, RERANK_INPUT_SIZE, RERANK_INPUT_SIZE, foregroundMask = mask256)
+            val pixels = EmbeddingMath.normalizeRealPhotoLighting(rawPixels)
+
+            val maskGrid16 = ProductShapeMath.downsampleMaskToPatchGrid(cutout.cropMask128, ProductShapeMath.SHAPE_GRID, RERANK_GRID)
+            val rawTokens = runDinoInference(pixels, RERANK_INPUT_SIZE) ?: return null
+            val ext = EmbeddingMath.extractDinoV3Features(
+                flatTokens = rawTokens,
+                gridSize = RERANK_GRID,
+                buildLocalPatches = true,
+                foregroundOnlyForQuery = true,
+                isManuallyCropped = true,
+                foregroundMaskGrid = maskGrid16
+            )
+
+            val flippedPixels = flipPixelsHorizontal(pixels, RERANK_INPUT_SIZE, RERANK_INPUT_SIZE)
+            val flippedMaskGrid16 = ProductShapeMath.flipMaskHorizontal(maskGrid16, RERANK_GRID)
+            val rawFlipTokens = runDinoInference(flippedPixels, RERANK_INPUT_SIZE)
+            var flipGlobal: FloatArray? = null
+            var flipPatches: PatchSet? = null
+            val extraPatchSums = ArrayList<FloatArray>(1)
+            if (rawFlipTokens != null) {
+                val fExt = EmbeddingMath.extractDinoV3Features(
+                    flatTokens = rawFlipTokens,
+                    gridSize = RERANK_GRID,
+                    buildLocalPatches = true,
+                    foregroundOnlyForQuery = true,
+                    isManuallyCropped = true,
+                    foregroundMaskGrid = flippedMaskGrid16
+                )
+                flipGlobal = fExt.global768
+                flipPatches = fExt.localPatches
+                if (fExt.patchSummary384.isNotEmpty()) extraPatchSums.add(fExt.patchSummary384)
+            }
+
+            // Background-erased SigLIP 2 (+ Flip-TTA)
+            val siglipVecs = ArrayList<FloatArray>(2)
+            extractSiglipFromBitmap(iso, rect = null, flipHorizontal = false, useStudioBg = true)?.let { siglipVecs.add(it) }
+            extractSiglipFromBitmap(iso, rect = null, flipHorizontal = true, useStudioBg = true)?.let { siglipVecs.add(it) }
+
+            // 144-d Pure Silhouette + Masked Edge-HOG Shape Signature (+ Flip-TTA)
+            val shapeSigs = ArrayList<FloatArray>(2)
+            computeShapeSignatureFromIsolated(iso, cutout.cropMask128, flipHorizontal = false)?.let { shapeSigs.add(it) }
+            computeShapeSignatureFromIsolated(iso, cutout.cropMask128, flipHorizontal = true)?.let { shapeSigs.add(it) }
+
+            PhotoFeatures(
+                semantic = ext.global768,
+                colorHist = colorHist,
+                patchSummary384 = ext.patchSummary384,
+                extraPatchSummaries384 = extraPatchSums,
+                flippedSemantic = flipGlobal,
+                autoDetectedBox = autoBox,
+                localPatches = ext.localPatches,
+                flippedLocalPatches = flipPatches,
+                siglipVectors = siglipVecs,
+                shapeSignatures = shapeSigs,
+                didEraseBackground = true
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (prepared !== iso) prepared.recycle()
         }
     }
 
@@ -580,7 +792,8 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
                     localPatchScore = bestLocal.combinedScore,
                     colorScore = match.colorScore,
                     hasColor = hasColor,
-                    mode = mode
+                    mode = mode,
+                    shapeScore = match.shapeScore
                 )
                 rerankedHead.add(
                     match.copy(
@@ -603,10 +816,10 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
     }
 
     /**
-     * Stage-3 Locate-and-Zoom Close-Up Verification over the Top-8 candidates:
+     * Stage-3 Locate-and-Zoom Close-Up Verification over the Top-10 candidates:
      * When Stage-2 localized the target product to a sub-region (< 74% area) of a cluttered
      * showroom photo, decodes the candidate at high resolution (768px), crops that EXACT
-     * localized product box, zooms it to 256x256, and re-verifies fine details up close!
+     * localized product box, erases its background via Silueta, zooms to 256x256, and re-verifies!
      */
     suspend fun zoomVerifyTopMatches(
         queryFeatures: PhotoFeatures,
@@ -647,23 +860,38 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
             val zoomedExt = try {
                 val cropped = cropBitmap(hiRes, box)
                 try {
-                    val prepared = prepareDinoBitmap(cropped, targetSize = RERANK_INPUT_SIZE, forceLetterbox = true)
+                    val subCut = cutoutEngine.isolateProduct(cropped, maxCutoutEdge = 448)
+                    val targetBmp = subCut?.isolatedBitmap ?: cropped
+                    val mask16 = subCut?.let {
+                        ProductShapeMath.downsampleMaskToPatchGrid(it.cropMask128, ProductShapeMath.SHAPE_GRID, RERANK_GRID)
+                    }
                     try {
-                        val rawPixels = IntArray(RERANK_INPUT_SIZE * RERANK_INPUT_SIZE)
-                        prepared.getPixels(rawPixels, 0, RERANK_INPUT_SIZE, 0, 0, RERANK_INPUT_SIZE, RERANK_INPUT_SIZE)
-                        val pixels = EmbeddingMath.normalizeRealPhotoLighting(rawPixels)
-                        val rawTokens = runDinoInference(pixels, RERANK_INPUT_SIZE)
-                        rawTokens?.let {
-                            EmbeddingMath.extractDinoV3Features(
-                                flatTokens = it,
-                                gridSize = RERANK_GRID,
-                                buildLocalPatches = true,
-                                foregroundOnlyForQuery = false,
-                                isManuallyCropped = true
-                            )
+                        val prepared = prepareDinoBitmap(
+                            targetBmp,
+                            targetSize = RERANK_INPUT_SIZE,
+                            forceLetterbox = true,
+                            useStudioBg = subCut != null
+                        )
+                        try {
+                            val rawPixels = IntArray(RERANK_INPUT_SIZE * RERANK_INPUT_SIZE)
+                            prepared.getPixels(rawPixels, 0, RERANK_INPUT_SIZE, 0, 0, RERANK_INPUT_SIZE, RERANK_INPUT_SIZE)
+                            val pixels = EmbeddingMath.normalizeRealPhotoLighting(rawPixels)
+                            val rawTokens = runDinoInference(pixels, RERANK_INPUT_SIZE)
+                            rawTokens?.let {
+                                EmbeddingMath.extractDinoV3Features(
+                                    flatTokens = it,
+                                    gridSize = RERANK_GRID,
+                                    buildLocalPatches = true,
+                                    foregroundOnlyForQuery = false,
+                                    isManuallyCropped = true,
+                                    foregroundMaskGrid = mask16
+                                )
+                            }
+                        } finally {
+                            if (prepared !== targetBmp) prepared.recycle()
                         }
                     } finally {
-                        if (prepared !== cropped) prepared.recycle()
+                        subCut?.isolatedBitmap?.recycle()
                     }
                 } finally {
                     if (cropped !== hiRes) cropped.recycle()
@@ -696,7 +924,6 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
             } else {
                 match.semanticScore
             }
-            // Close-up zoom verification refines both false-positive rejections and true small-object boosts
             val refinedLocal = (0.42f * prevLocalCombined + 0.58f * zoomComposite).coerceIn(0f, 1f)
             val refinedGlobal = max(match.semanticScore, 0.50f * match.semanticScore + 0.50f * bestZoomGlobal)
             val hasColor = queryFeatures.colorHist.isNotEmpty() && match.photo.colorHist.isNotEmpty()
@@ -705,7 +932,8 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
                 localPatchScore = refinedLocal,
                 colorScore = match.colorScore,
                 hasColor = hasColor,
-                mode = mode
+                mode = mode,
+                shapeScore = match.shapeScore
             )
             verified.add(
                 match.copy(
@@ -726,8 +954,22 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
         combined
     }
 
+    /**
+     * Extracts 16x16 candidate patches strictly on the Silueta background-erased product cutout
+     * (masking out room walls/floors/clutter so Stage-2 ONLY compares product part -> product part!).
+     */
     private fun extractFullCandidatePatches256(bitmap: Bitmap): PatchSet? {
-        val prepared = prepareDinoBitmap(bitmap, targetSize = RERANK_INPUT_SIZE, forceLetterbox = true)
+        val cutout = cutoutEngine.isolateProduct(bitmap, maxCutoutEdge = 448)
+        val targetBmp = cutout?.isolatedBitmap ?: bitmap
+        val maskGrid16 = cutout?.let {
+            ProductShapeMath.downsampleMaskToPatchGrid(it.cropMask128, ProductShapeMath.SHAPE_GRID, RERANK_GRID)
+        }
+        val prepared = prepareDinoBitmap(
+            targetBmp,
+            targetSize = RERANK_INPUT_SIZE,
+            forceLetterbox = true,
+            useStudioBg = cutout != null
+        )
         return try {
             val rawPixels = IntArray(RERANK_INPUT_SIZE * RERANK_INPUT_SIZE)
             prepared.getPixels(rawPixels, 0, RERANK_INPUT_SIZE, 0, 0, RERANK_INPUT_SIZE, RERANK_INPUT_SIZE)
@@ -738,12 +980,14 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
                 gridSize = RERANK_GRID,
                 buildLocalPatches = true,
                 foregroundOnlyForQuery = false,
-                isManuallyCropped = false
+                isManuallyCropped = cutout != null,
+                foregroundMaskGrid = maskGrid16
             ).localPatches
         } catch (_: Throwable) {
             null
         } finally {
-            if (prepared !== bitmap) prepared.recycle()
+            if (prepared !== targetBmp) prepared.recycle()
+            cutout?.isolatedBitmap?.recycle()
         }
     }
 
@@ -831,7 +1075,12 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
         }
     }
 
-    private fun prepareDinoBitmap(src: Bitmap, targetSize: Int, forceLetterbox: Boolean): Bitmap {
+    private fun prepareDinoBitmap(
+        src: Bitmap,
+        targetSize: Int,
+        forceLetterbox: Boolean,
+        useStudioBg: Boolean = false
+    ): Bitmap {
         val w = max(1, src.width)
         val h = max(1, src.height)
         val aspect = max(w, h).toFloat() / min(w, h).toFloat()
@@ -843,7 +1092,11 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
             val scaled = Bitmap.createScaledBitmap(src, tw, th, true)
             val canvasBmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(canvasBmp)
-            canvas.drawColor(Color.rgb(124, 116, 104))
+            if (useStudioBg) {
+                canvas.drawColor(Color.rgb(ProductShapeMath.STUDIO_BG_R, ProductShapeMath.STUDIO_BG_G, ProductShapeMath.STUDIO_BG_B))
+            } else {
+                canvas.drawColor(Color.rgb(124, 116, 104))
+            }
             val left = (targetSize - tw) / 2f
             val top = (targetSize - th) / 2f
             canvas.drawBitmap(scaled, left, top, null)
@@ -961,6 +1214,10 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
             siglipSession?.close()
         } catch (_: Throwable) {
         }
+        try {
+            cutoutEngine.close()
+        } catch (_: Throwable) {
+        }
         session = null
         siglipSession = null
     }
@@ -983,9 +1240,9 @@ class ImageEmbeddingEngine(private val context: Context) : Closeable {
         private const val MAX_DECODE_EDGE = 360
         private const val MAX_CROP_DECODE_EDGE = 768
 
-        const val STAGE2_RERANK_LIMIT = 52
-        const val STAGE2_QE_LIMIT = 16
-        const val STAGE3_ZOOM_LIMIT = 12
+        const val STAGE2_RERANK_LIMIT = 36
+        const val STAGE2_QE_LIMIT = 12
+        const val STAGE3_ZOOM_LIMIT = 10
 
         private const val INV_255 = 1f / 255f
         private const val MEAN_R = 0.485f
