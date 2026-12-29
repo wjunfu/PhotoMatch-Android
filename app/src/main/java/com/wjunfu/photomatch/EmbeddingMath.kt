@@ -973,20 +973,20 @@ object EmbeddingMath {
             val meanB = (sumB / sampleCount).toFloat().coerceAtLeast(12f)
             val avg = (meanR + meanG + meanB) / 3f
             Triple(
-                (avg / meanR).coerceIn(0.80f, 1.28f),
-                (avg / meanG).coerceIn(0.84f, 1.20f),
-                (avg / meanB).coerceIn(0.80f, 1.32f)
+                (avg / meanR).coerceIn(0.72f, 1.38f),
+                (avg / meanG).coerceIn(0.80f, 1.25f),
+                (avg / meanB).coerceIn(0.72f, 1.42f)
             )
         } else {
             Triple(1f, 1f, 1f)
         }
 
-        val span = (p98 - p2).coerceAtLeast(32).toFloat()
-        val needStretch = (p2 > 14 || p98 < 236) && span < 230f
-        val stretchScale = if (needStretch) 244f / span else 1f
-        val stretchOffset = if (needStretch) p2.toFloat() else 0f
+        val span = (p98 - p2).coerceAtLeast(48).toFloat()
+        val needStretch = (p2 > 14 || p98 < 236) && span < 225f
+        val stretchScale = if (needStretch) (236f / span).coerceAtMost(1.65f) else 1f
+        val stretchMid = (p2 + p98) * 0.5f
 
-        val blend = 0.55f
+        val blend = 0.60f
         val invBlend = 1f - blend
         val out = IntArray(n)
         for (i in 0 until n) {
@@ -1000,9 +1000,12 @@ object EmbeddingMath {
             var gc = g0 * gainG
             var bc = b0 * gainB
             if (needStretch) {
-                rc = (rc - stretchOffset) * stretchScale
-                gc = (gc - stretchOffset) * stretchScale
-                bc = (bc - stretchOffset) * stretchScale
+                val lum = (0.299f * rc + 0.587f * gc + 0.114f * bc).coerceAtLeast(1f)
+                val targetLum = (128f + (lum - stretchMid) * stretchScale).coerceIn(0f, 255f)
+                val lumRatio = (targetLum / lum).coerceIn(0.65f, 1.55f)
+                rc *= lumRatio
+                gc *= lumRatio
+                bc *= lumRatio
             }
             val rOut = (r0 * invBlend + rc.coerceIn(0f, 255f) * blend).roundToInt().coerceIn(0, 255)
             val gOut = (g0 * invBlend + gc.coerceIn(0f, 255f) * blend).roundToInt().coerceIn(0, 255)
