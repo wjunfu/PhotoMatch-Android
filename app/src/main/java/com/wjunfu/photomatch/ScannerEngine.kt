@@ -610,9 +610,10 @@ object ScannerEngine {
         val n = w * h
         if (n == 0 || filter == ScanFilter.ORIGINAL) return src.copyOf()
 
-        // Step 1: Dual-scale local bright-paper illumination envelope (fine kills sharp phone/hand shadows;
-        // broad kills uneven overhead lamp falloff without leaving halos around bold headers)
-        val ds = max(1, min(w, h) / 56)
+        // Step 1: Dual-scale neutral-paper illumination envelope (fine kills sharp phone/hand shadows;
+        // broad kills uneven overhead lamp falloff; excludes chromatic product photos & red seals so
+        // embedded furniture pictures never get washed out to white!)
+        val ds = max(1, min(w, h) / 48)
         val sw = max(4, (w + ds - 1) / ds)
         val sh = max(4, (h + ds - 1) / ds)
         val bgR = FloatArray(sw * sh)
@@ -626,6 +627,7 @@ object ScannerEngine {
                 val x0 = bx * ds
                 val x1 = min(w, x0 + ds)
                 var maxR = 40; var maxG = 40; var maxB = 40
+                var foundNeutral = false
                 var y = y0
                 while (y < y1) {
                     val row = y * w
@@ -635,17 +637,30 @@ object ScannerEngine {
                         val r = (px ushr 16) and 0xFF
                         val g = (px ushr 8) and 0xFF
                         val b = px and 0xFF
-                        if (r > maxR) maxR = r
-                        if (g > maxG) maxG = g
-                        if (b > maxB) maxB = b
+                        val mx = max(r, max(g, b))
+                        val mn = min(r, min(g, b))
+                        // Only sample neutral paper pixels (ignore colorful product photos / red seals)
+                        if (mx > 0 && (mx - mn) * 100 <= mx * 20) {
+                            foundNeutral = true
+                            if (r > maxR) maxR = r
+                            if (g > maxG) maxG = g
+                            if (b > maxB) maxB = b
+                        }
                         x += max(1, ds / 3)
                     }
                     y += max(1, ds / 3)
                 }
                 val idx = by * sw + bx
-                bgR[idx] = maxR.toFloat()
-                bgG[idx] = maxG.toFloat()
-                bgB[idx] = maxB.toFloat()
+                if (foundNeutral) {
+                    bgR[idx] = maxR.toFloat()
+                    bgG[idx] = maxG.toFloat()
+                    bgB[idx] = maxB.toFloat()
+                } else {
+                    // Chromatic block (embedded photo/seal): leave low so surrounding white paper dilates cleanly across it
+                    bgR[idx] = 40f
+                    bgG[idx] = 40f
+                    bgB[idx] = 40f
+                }
             }
         }
         val broadR = bgR.copyOf(); val broadG = bgG.copyOf(); val broadB = bgB.copyOf()
@@ -656,18 +671,23 @@ object ScannerEngine {
         boxBlurSeparable(bgR, sw, sh, radius = 2)
         boxBlurSeparable(bgG, sw, sh, radius = 2)
         boxBlurSeparable(bgB, sw, sh, radius = 2)
-        // Broad envelope (radius 5) prevents dark logos/headers from pulling down local paper white
-        dilateMaxSeparable(broadR, sw, sh, radius = 5)
-        dilateMaxSeparable(broadG, sw, sh, radius = 5)
-        dilateMaxSeparable(broadB, sw, sh, radius = 5)
-        boxBlurSeparable(broadR, sw, sh, radius = 5)
-        boxBlurSeparable(broadG, sw, sh, radius = 5)
-        boxBlurSeparable(broadB, sw, sh, radius = 5)
+        // Broad envelope (radius 8) bridges across large embedded photos & bold logos smoothly
+        dilateMaxSeparable(broadR, sw, sh, radius = 8)
+        dilateMaxSeparable(broadG, sw, sh, radius = 8)
+        dilateMaxSeparable(broadB, sw, sh, radius = 8)
+        boxBlurSeparable(broadR, sw, sh, radius = 6)
+        boxBlurSeparable(broadG, sw, sh, radius = 6)
+        boxBlurSeparable(broadB, sw, sh, radius = 6)
         for (i in bgR.indices) {
-            // Favor fine envelope in shadows, while never dipping far below broad paper envelope
-            bgR[i] = max(bgR[i], broadR[i] * 0.86f) * 0.65f + broadR[i] * 0.35f
-            bgG[i] = max(bgG[i], broadG[i] * 0.86f) * 0.65f + broadG[i] * 0.35f
-            bgB[i] = max(bgB[i], broadB[i] * 0.86f) * 0.65f + broadB[i] * 0.35f
+            if (bgR[i] < 60f && bgG[i] < 60f && bgB[i] < 60f) {
+                bgR[i] = max(60f, broadR[i])
+                bgG[i] = max(60f, broadG[i])
+                bgB[i] = max(60f, broadB[i])
+            } else {
+                bgR[i] = max(bgR[i], broadR[i] * 0.86f) * 0.65f + broadR[i] * 0.35f
+                bgG[i] = max(bgG[i], broadG[i] * 0.86f) * 0.65f + broadG[i] * 0.35f
+                bgB[i] = max(bgB[i], broadB[i] * 0.86f) * 0.65f + broadB[i] * 0.35f
+            }
         }
 
         val out = IntArray(n)
