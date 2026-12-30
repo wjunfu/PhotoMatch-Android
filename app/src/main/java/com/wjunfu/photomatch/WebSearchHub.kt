@@ -28,7 +28,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -48,6 +47,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.CircularProgressIndicator
@@ -89,64 +89,80 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Open-source Chrome-extension-ported visual sourcing engines (zero paid APIs, zero third-party
- * image hosts; ported cleanly from `dessant/search-by-image` v8.5.4 + `AiPrice`).
+ * Native Android App handoff targets for mobile-first visual sourcing (no cramped PC desktop webpages!).
+ */
+enum class NativeSourcingApp(
+    val label: String,
+    val subtitle: String,
+    val packageNames: List<String>,
+    val deepLinks: List<String> = emptyList(),
+    val supportsDirectImageShare: Boolean = false
+) {
+    GOOGLE_LENS(
+        label = "Google Lens",
+        subtitle = "直传原图秒识海外",
+        packageNames = listOf("com.google.ar.lens", "com.google.android.googlequicksearchbox"),
+        supportsDirectImageShare = true
+    ),
+    ALIBABA_1688(
+        label = "1688 App",
+        subtitle = "存首张直唤源头工厂",
+        packageNames = listOf("com.alibaba.wireless"),
+        deepLinks = listOf("wireless1688://", "alipays://")
+    ),
+    TAOBAO(
+        label = "淘宝拍立淘",
+        subtitle = "存首张直唤拍立淘",
+        packageNames = listOf("com.taobao.taobao"),
+        deepLinks = listOf("taobao://s.taobao.com/search?q=", "taobao://")
+    ),
+    PINDUODUO(
+        label = "拼多多",
+        subtitle = "存首张直唤比价",
+        packageNames = listOf("com.xunmeng.pinduoduo"),
+        deepLinks = listOf("pinduoduo://")
+    )
+}
+
+/**
+ * Mobile-portrait-friendly built-in WebView fallback engines (strictly Mobile Chrome UA, zero PC desktop sites!).
  */
 enum class SourcingEngine(
     val label: String,
     val regionTag: String,
     val entryUrl: String,
-    val useDesktopUa: Boolean
+    val useDesktopUa: Boolean = false
 ) {
-    ALIBABA_1688("1688", "国内源头工厂", "https://www.1688.com/", true),
-    TAOBAO("淘宝", "国内拍立淘", "https://www.taobao.com/", true),
-    AIPRICE("拼多多/聚合", "1688/淘宝/拼多多/国际站", "https://www.aiprice.com/en/img/search", true),
-    GOOGLE_LENS("Google Lens", "海外全网/Amazon", "https://www.google.com/webhp", true),
-    YANDEX("Yandex", "俄区 Ozon/欧洲原图", "https://yandex.com/images/", false),
-    BING("Bing 视觉", "国内外直连", "https://www.bing.com/images", false),
-    WILDBERRIES("Wildberries", "俄区电商", "https://www.wildberries.ru/", true)
+    BING("Bing 手机视觉", "国内外直连竖屏", "https://www.bing.com/images", false),
+    YANDEX("Yandex 手机识图", "海外/俄区原图", "https://yandex.com/images/", false),
+    AIPRICE("AiPrice 聚合", "1688/淘宝/拼多多", "https://www.aiprice.com/en/img/search", false)
 }
 
 /**
- * Pure-Kotlin generator for Chrome-extension-style `DataTransfer` & native form upload scripts.
- * Runs safely inside the visible WebView; never attempts to bypass CAPTCHAs or logins.
+ * Pure-Kotlin generator for mobile-portrait WebView `DataTransfer` & form upload scripts.
+ * Runs safely inside the visible WebView with strict Mobile UA; never bypasses logins or CAPTCHAs.
  */
 object WebSourcingScripts {
 
-    const val DESKTOP_CHROME_UA =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
     const val MOBILE_CHROME_UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"
 
-    /**
-     * Checks whether the current WebView URL is already on a search result or interactive gate page
-     * so auto-injection runs only on the entry page and never loops.
-     */
     fun shouldInjectAutoUpload(engine: SourcingEngine, currentUrl: String?): Boolean {
         if (currentUrl.isNullOrBlank()) return false
         val lower = currentUrl.lowercase()
-        // Never auto-inject on login, CAPTCHA, or error pages — let the user interact naturally
         if (lower.contains("login.") || lower.contains("/sorry") || lower.contains("/showcaptcha") ||
             lower.contains("passport.") || lower.contains("verify")
         ) {
             return false
         }
         return when (engine) {
-            SourcingEngine.ALIBABA_1688 -> lower.contains("1688.com") && !lower.contains("tab=imagesearch")
-            SourcingEngine.TAOBAO -> lower.contains("taobao.com") && !lower.contains("imgsearchorigin=") && !lower.contains("s.taobao.com/search")
-            SourcingEngine.AIPRICE -> lower.contains("aiprice.com") && lower.contains("img/search")
-            SourcingEngine.GOOGLE_LENS -> lower.contains("google.com") && !lower.contains("lens.google.com/search") && !lower.contains("tbm=isch")
+            SourcingEngine.BING -> lower.contains("bing.com/images") && !lower.contains("iss=sbiupload")
             SourcingEngine.YANDEX -> (lower.contains("yandex.com/images") || lower.contains("yandex.ru/images") || lower.contains("ya.ru/images")) &&
                 !lower.contains("cbir_id=")
-            SourcingEngine.BING -> lower.contains("bing.com/images") && !lower.contains("iss=sbiupload")
-            SourcingEngine.WILDBERRIES -> lower.contains("wildberries.ru") && !lower.contains("photo-search")
+            SourcingEngine.AIPRICE -> lower.contains("aiprice.com") && lower.contains("img/search")
         }
     }
 
-    /**
-     * Builds the JavaScript auto-upload snippet for the given [engine] using the locally cropped
-     * product image's Base64 JPEG payload (zero third-party image host).
-     */
     fun buildAutoUploadScript(engine: SourcingEngine, base64Jpeg: String, forceRun: Boolean = false): String {
         val safeB64 = base64Jpeg.replace("\n", "").replace("\r", "").replace("'", "")
         val guard = if (forceRun) "window.__pmRunId = (window.__pmRunId||0)+1;" else """
@@ -178,114 +194,57 @@ object WebSourcingScripts {
                   var el = document.querySelector(selector);
                   if (el) { obs.disconnect(); resolve(el); }
                 });
-                obs.observe(document.documentElement || document.body, {childList: true, subtree: true, attributes: true});
-                setTimeout(function() { obs.disconnect(); resolve(document.querySelector(selector)); }, timeoutMs || 12000);
+                obs.observe(document.documentElement, {childList: true, subtree: true});
+                setTimeout(function() { obs.disconnect(); resolve(document.querySelector(selector)); }, timeoutMs || 6500);
               });
             }
         """.trimIndent()
 
-        val body = when (engine) {
-            SourcingEngine.ALIBABA_1688 -> """
-                var origOpen = window.open;
-                window.open = function(u) {
-                  if (u && String(u).indexOf('imageSearch') >= 0) { location.replace(u); return null; }
-                  return origOpen ? origOpen.apply(this, arguments) : null;
-                };
-                var input = await waitNode('input.image-file-reader-wrapper, input[type="file"][accept*="image"], input[type="file"]', 12000);
-                if (!input) return;
-                var data = b64ToFile('$safeB64', 'product.jpg');
-                setInputFile(input, data.file);
-            """.trimIndent()
-
-            SourcingEngine.TAOBAO -> """
-                var origOpen = window.open;
-                window.open = function(u) {
-                  if (u && String(u).indexOf('imgSearch') >= 0) { location.replace(u); return null; }
-                  return origOpen ? origOpen.apply(this, arguments) : null;
-                };
-                var icon = await waitNode('div.image-search-icon-wrapper, .image-search-icon-wrapper, [class*="image-search-icon"]', 10000);
-                if (icon && !document.querySelector('input[type="file"]')) icon.click();
-                var input = await waitNode('input[type="file"]', 10000);
-                if (!input) return;
-                var data = b64ToFile('$safeB64', 'product.jpg');
-                setInputFile(input, data.file);
-                var btn = await waitNode('div#image-search-upload-button.upload-button-active, #image-search-upload-button', 8000);
-                if (btn) btn.click();
-            """.trimIndent()
-
-            SourcingEngine.AIPRICE -> """
-                var input = await waitNode('input[type="file"]', 12000);
-                if (!input) return;
-                var data = b64ToFile('$safeB64', 'product.jpg');
-                setInputFile(input, data.file);
-            """.trimIndent()
-
-            SourcingEngine.GOOGLE_LENS -> """
-                var inputSel = 'input[type="file"][name="encoded_image"]';
-                if (!document.querySelector(inputSel)) {
-                  var btn = await waitNode('div[data-base-lens-url], div[data-is-images-mode]', 10000);
-                  if (btn) btn.click();
+        val engineLogic = when (engine) {
+            SourcingEngine.BING -> """
+                var cam = await waitNode('#sb_sbi, #sb_sbip, .camera.icon, button[aria-label*="image"], button[aria-label*="图像"]', 5000);
+                if (cam) cam.click();
+                var inp = await waitNode('input#sb_fileinput, input[type="file"]', 5500);
+                if (inp) {
+                  setInputFile(inp, pack.file);
+                  return 'bing:uploaded';
                 }
-                var input = await waitNode(inputSel + ', input[type="file"]', 10000);
-                if (!input) return;
-                var data = b64ToFile('$safeB64', 'product.jpg');
-                setInputFile(input, data.file);
+                return 'bing:waiting_camera_tap';
             """.trimIndent()
 
             SourcingEngine.YANDEX -> """
-                var h1 = document.querySelector('h1');
-                if (h1 && h1.textContent && h1.textContent.toLowerCase().indexOf('under construction') >= 0 && location.host === 'yandex.com') {
-                  location.replace('https://yandex.ru/images/');
-                  return;
+                var cam = await waitNode('button[aria-label*="image"], button[aria-label*="картинк"], .cbir-icon, .input__cbir-button', 4500);
+                if (cam) cam.click();
+                var inp = await waitNode('input[type="file"][name="upfile"], input[type="file"]', 5500);
+                if (inp) {
+                  setInputFile(inp, pack.file);
+                  return 'yandex:uploaded';
                 }
-                var data = b64ToFile('$safeB64', 'product.jpg');
-                var fd = new FormData();
-                fd.append('upfile', data.blob, 'product.jpg');
-                var uploadUrl = 'https://' + location.host + '/images/touch/search?rpt=imageview&format=json&request=' +
-                  encodeURIComponent(JSON.stringify({blocks: [{block: 'cbir-uploader__get-cbir-id'}]}));
-                var resp = await fetch(uploadUrl, {
-                  method: 'POST',
-                  body: fd,
-                  headers: {'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, */*'},
-                  credentials: 'include'
-                });
-                if (resp.ok) {
-                  var json = await resp.json();
-                  var p = json && json.blocks && json.blocks[0] && json.blocks[0].params;
-                  if (p && p.cbirId) {
-                    location.replace('https://' + location.host + '/images/search?cbir_id=' + encodeURIComponent(p.cbirId) +
-                      '&rpt=imageview&tabInt=1&url=' + encodeURIComponent(p.originalImageUrl || ''));
-                  }
-                }
+                return 'yandex:waiting_camera_tap';
             """.trimIndent()
 
-            SourcingEngine.BING -> """
-                var form = document.createElement('form');
-                form.method = 'POST';
-                form.enctype = 'multipart/form-data';
-                form.action = 'https://www.bing.com/images/search?view=detailv2&iss=sbiupload&FORM=SBIHMP&sbifnm=product.jpg';
-                var inp = document.createElement('input');
-                inp.type = 'hidden';
-                inp.name = 'imageBin';
-                inp.value = '$safeB64';
-                form.appendChild(inp);
-                document.body.appendChild(form);
-                form.submit();
-            """.trimIndent()
-
-            SourcingEngine.WILDBERRIES -> """
-                var btn = await waitNode('div#searchByImageFormAbNew', 10000);
-                if (btn && !btn.classList.contains('hide')) btn.click();
-                var input = await waitNode('input#popUpFileInput, input.j-photo-search__label, input[type="file"]', 10000);
-                if (!input) return;
-                var data = b64ToFile('$safeB64', 'product.jpg');
-                setInputFile(input, data.file);
-                var go = await waitNode('button#searchGoodsButton', 8000);
-                if (go) go.click();
+            SourcingEngine.AIPRICE -> """
+                var inp = await waitNode('input[type="file"]', 6500);
+                if (inp) {
+                  setInputFile(inp, pack.file);
+                  return 'aiprice:uploaded';
+                }
+                return 'aiprice:waiting_input';
             """.trimIndent()
         }
 
-        return "(async function(){ try { $guard $helpers $body } catch(e) { console.log('PMUploadErr', e); } })();"
+        return """
+            (async function() {
+              try {
+                $guard
+                $helpers
+                var pack = b64ToFile('$safeB64', 'product_query.jpg');
+                $engineLogic
+              } catch (e) {
+                return 'err:' + (e && e.message ? e.message : String(e));
+              }
+            })();
+        """.trimIndent()
     }
 }
 
@@ -298,13 +257,14 @@ fun WebSourcingHubDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var selectedEngine by remember { mutableStateOf(SourcingEngine.ALIBABA_1688) }
+
+    // Mobile-first: start on Native App Launcher Hub; open portrait mobile WebView only when tapped!
+    var activeWebEngine by remember { mutableStateOf<SourcingEngine?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var currentUrl by remember { mutableStateOf(SourcingEngine.ALIBABA_1688.entryUrl) }
     var pageProgress by remember { mutableIntStateOf(0) }
     var isInjecting by remember { mutableStateOf(false) }
 
-    // AI sourcing keywords state
+    // Optional AI sourcing keywords
     var showKeywordsSheet by remember { mutableStateOf(false) }
     var isLoadingKeywords by remember { mutableStateOf(false) }
     var keywordsResult by remember { mutableStateOf<SourcingKeywordsResult?>(null) }
@@ -315,7 +275,6 @@ fun WebSourcingHubDialog(
         FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", subjectFile)
     }
 
-    // Prepare compact <= 780px Base64 JPEG once off the main thread for instant multi-tab injection
     var base64Payload by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(subjectFile) {
         base64Payload = withContext(Dispatchers.IO) {
@@ -328,21 +287,102 @@ fun WebSourcingHubDialog(
         if (!force && !WebSourcingScripts.shouldInjectAutoUpload(engine, wv.url)) return
         isInjecting = true
         val js = WebSourcingScripts.buildAutoUploadScript(engine, b64, forceRun = force)
-        wv.evaluateJavascript(js) {
-            isInjecting = false
+        wv.evaluateJavascript(js) { isInjecting = false }
+    }
+
+    fun openMobileWeb(engine: SourcingEngine) {
+        activeWebEngine = engine
+        val wv = webViewRef ?: return
+        wv.settings.userAgentString = WebSourcingScripts.MOBILE_CHROME_UA
+        wv.loadUrl(engine.entryUrl)
+    }
+
+    fun launchNativeSourcingApp(app: NativeSourcingApp) {
+        scope.launch {
+            if (app.supportsDirectImageShare) {
+                // Direct ACTION_SEND image straight into Google Lens / Google App!
+                val pm = context.packageManager
+                var launched = false
+                for (pkg in app.packageNames) {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/jpeg"
+                        putExtra(Intent.EXTRA_STREAM, subjectUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        setPackage(pkg)
+                    }
+                    if (shareIntent.resolveActivity(pm) != null) {
+                        try {
+                            context.startActivity(shareIntent)
+                            launched = true
+                            break
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                if (launched) {
+                    onToast("已将商品图直传 ${app.label}")
+                } else {
+                    val chooser = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/jpeg"
+                        putExtra(Intent.EXTRA_STREAM, subjectUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(chooser, "选择本机识图 App"))
+                    onToast("未检测到 ${app.label}，已打开系统识图分享")
+                }
+                return@launch
+            }
+
+            // Domestic e-commerce apps (1688 / Taobao / PDD): save clean subject as newest gallery photo #1 + launch native app!
+            val savedUri = withContext(Dispatchers.IO) { saveSubjectToGallery(context, subjectFile) }
+            val pm = context.packageManager
+            var launched = false
+            for (pkg in app.packageNames) {
+                val launchIntent = pm.getLaunchIntentForPackage(pkg)
+                if (launchIntent != null) {
+                    try {
+                        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(launchIntent)
+                        launched = true
+                        break
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            if (!launched) {
+                for (scheme in app.deepLinks) {
+                    try {
+                        val i = Intent(Intent.ACTION_VIEW, Uri.parse(scheme)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(i)
+                        launched = true
+                        break
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            if (launched) {
+                onToast(
+                    if (savedUri != null) "商品图已存相册第 1 张，在 ${app.label} 点相机即可秒搜"
+                    else "已打开 ${app.label}，点相机识图即可"
+                )
+            } else {
+                onToast(
+                    if (savedUri != null) "未安装 ${app.label}，商品图已存入相册首位；也可点下方手机网页直搜"
+                    else "未安装 ${app.label}，可点下方手机网页直搜"
+                )
+            }
         }
     }
 
-    fun loadEngine(engine: SourcingEngine) {
-        selectedEngine = engine
-        val wv = webViewRef ?: return
-        wv.settings.userAgentString = if (engine.useDesktopUa) {
-            WebSourcingScripts.DESKTOP_CHROME_UA
-        } else {
-            WebSourcingScripts.MOBILE_CHROME_UA
+    fun launchSystemImageShare() {
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, subjectUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        currentUrl = engine.entryUrl
-        wv.loadUrl(engine.entryUrl)
+        context.startActivity(Intent.createChooser(share, "发送到识图 App / 微信 / 小红书"))
     }
 
     fun runAiKeywords() {
@@ -358,7 +398,7 @@ fun WebSourcingHubDialog(
             val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(subjectFile.absolutePath) }
             if (bmp == null) {
                 isLoadingKeywords = false
-                keywordsError = "无法读取单品裁剪图"
+                keywordsError = "无法读取商品图"
                 return@launch
             }
             val res = try {
@@ -392,234 +432,393 @@ fun WebSourcingHubDialog(
                 .fillMaxSize()
                 .background(MinimalPalette.Bg)
         ) {
-            // Compact top bar with cropped subject thumbnail + title + close
+            // Top bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MinimalPalette.Surface)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AsyncImage(
                     model = subjectUri,
-                    contentDescription = "已锁主体",
+                    contentDescription = "待搜商品",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(8.dp))
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(9.dp))
                 )
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "全网找款聚合台",
+                        text = if (activeWebEngine == null) "手机全网找款" else activeWebEngine!!.label,
                         color = MinimalPalette.Ivory,
-                        fontSize = 15.sp,
+                        fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
                     Text(
-                        text = "${selectedEngine.label} · ${selectedEngine.regionTag}",
+                        text = if (activeWebEngine == null) "原生 App 一键直达 · 手机竖屏网页兜底" else "${activeWebEngine!!.regionTag} · 手机竖屏适配",
                         color = MinimalPalette.Muted,
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(
-                    modifier = Modifier.size(34.dp),
-                    onClick = { webViewRef?.reload() }
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = MinimalPalette.Platinum, modifier = Modifier.size(18.dp))
+                if (activeWebEngine != null) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { activeWebEngine = null },
+                        shape = RoundedCornerShape(8.dp),
+                        color = MinimalPalette.SurfaceAlt,
+                        border = BorderStroke(0.7.dp, MinimalPalette.Hairline)
+                    ) {
+                        Text(
+                            text = "切回 App",
+                            color = MinimalPalette.Ivory,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(modifier = Modifier.size(34.dp), onClick = { webViewRef?.reload() }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = MinimalPalette.Platinum, modifier = Modifier.size(18.dp))
+                    }
                 }
-                IconButton(
-                    modifier = Modifier.size(34.dp),
-                    onClick = onDismiss
-                ) {
+                IconButton(modifier = Modifier.size(34.dp), onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Ivory, modifier = Modifier.size(20.dp))
                 }
             }
 
-            // Platform switcher strip
-            LazyRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MinimalPalette.Surface)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                items(SourcingEngine.entries) { engine ->
-                    val active = engine == selectedEngine
+            if (activeWebEngine == null) {
+                // === MOBILE-FIRST NATIVE APP LAUNCHER HUB ===
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    // Product preview banner
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        color = MinimalPalette.Surface,
+                        border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AsyncImage(
+                                model = subjectUri,
+                                contentDescription = "裁剪主体",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(12.dp))
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "已准备好商品主体图",
+                                    color = MinimalPalette.Ivory,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "优先直唤手机已装 App（原生竖屏、免验证码），未装 App 时可用下方手机版网页。",
+                                    color = MinimalPalette.Muted,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp
+                                )
+                            }
+                        }
+                    }
+
+                    // Section 1: Native Mobile Apps (2x2 Grid)
+                    Text(
+                        text = "原生 App 一键搜（最流畅）",
+                        color = MinimalPalette.Platinum,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    val apps = NativeSourcingApp.entries
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        for (rowIdx in apps.indices step 2) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                NativeAppCard(
+                                    app = apps[rowIdx],
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { launchNativeSourcingApp(apps[rowIdx]) }
+                                )
+                                if (rowIdx + 1 < apps.size) {
+                                    NativeAppCard(
+                                        app = apps[rowIdx + 1],
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { launchNativeSourcingApp(apps[rowIdx + 1]) }
+                                    )
+                                } else {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+
+                    // Quick universal actions: System Share + Save to Gallery #1
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { launchSystemImageShare() },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MinimalPalette.Ivory
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Share, contentDescription = null, tint = MinimalPalette.Ink, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("系统分享识图", color = MinimalPalette.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    scope.launch {
+                                        val saved = withContext(Dispatchers.IO) { saveSubjectToGallery(context, subjectFile) }
+                                        onToast(if (saved != null) "已存相册第 1 张" else "保存失败")
+                                    }
+                                },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MinimalPalette.SurfaceAlt,
+                            border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.SaveAlt, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("存相册首位", color = MinimalPalette.Ivory, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    // Section 2: Mobile Portrait WebView Fallback (strictly Mobile UA)
+                    Text(
+                        text = "手机竖屏网页直搜（无需装 App）",
+                        color = MinimalPalette.Platinum,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SourcingEngine.entries.forEach { engine ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { openMobileWeb(engine) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = MinimalPalette.Surface,
+                                border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.OpenInBrowser, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(engine.label, color = MinimalPalette.Ivory, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                        Text(engine.regionTag, color = MinimalPalette.Muted, fontSize = 11.5.sp)
+                                    }
+                                    Text("打开", color = MinimalPalette.Platinum, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
+
+                    // Section 3: Compact AI Keywords Action
                     Surface(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(100.dp))
-                            .clickable { loadEngine(engine) },
-                        shape = RoundedCornerShape(100.dp),
-                        color = if (active) MinimalPalette.Ivory else MinimalPalette.SurfaceAlt,
-                        border = BorderStroke(0.7.dp, if (active) MinimalPalette.Ivory else MinimalPalette.Hairline)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { runAiKeywords() },
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFF1A1812),
+                        border = BorderStroke(0.8.dp, Color(0x55F59E0B))
                     ) {
-                        Text(
-                            text = engine.label,
-                            color = if (active) MinimalPalette.Ink else MinimalPalette.Platinum,
-                            fontSize = 12.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFFFBBF24), modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("AI 生成中/英/俄搜款词", color = Color(0xFFFEF3C7), fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                Text("适合复制去 1688 / Amazon / Ozon 辅助文字找款", color = MinimalPalette.Muted, fontSize = 11.5.sp)
+                            }
+                            Text("生成", color = Color(0xFFFBBF24), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
-            }
+            } else {
+                // === MOBILE-PORTRAIT WEBVIEW MODE (STRICTLY MOBILE UA) ===
+                val engine = activeWebEngine!!
 
-            if (pageProgress in 1..99 || isInjecting) {
-                LinearProgressIndicator(
-                    progress = { if (pageProgress in 1..99) pageProgress / 100f else 0.9f },
-                    color = MinimalPalette.Ivory,
-                    trackColor = MinimalPalette.SurfaceAlt,
-                    modifier = Modifier.fillMaxWidth().height(2.dp)
-                )
-            }
-
-            // Persistent-cookie interactive WebView with silent file-chooser auto-feed
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MinimalPalette.Surface)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    items(SourcingEngine.entries) { item ->
+                        val active = item == engine
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(100.dp))
+                                .clickable { openMobileWeb(item) },
+                            shape = RoundedCornerShape(100.dp),
+                            color = if (active) MinimalPalette.Ivory else MinimalPalette.SurfaceAlt,
+                            border = BorderStroke(0.7.dp, if (active) MinimalPalette.Ivory else MinimalPalette.Hairline)
+                        ) {
+                            Text(
+                                text = item.label,
+                                color = if (active) MinimalPalette.Ink else MinimalPalette.Platinum,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             )
-                            val cm = CookieManager.getInstance()
-                            cm.setAcceptCookie(true)
-                            cm.setAcceptThirdPartyCookies(this, true)
+                        }
+                    }
+                }
 
-                            settings.apply {
-                                javaScriptEnabled = true
-                                domStorageEnabled = true
-                                databaseEnabled = true
-                                loadWithOverviewMode = true
-                                useWideViewPort = true
-                                builtInZoomControls = true
-                                displayZoomControls = false
-                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                                javaScriptCanOpenWindowsAutomatically = false
-                                userAgentString = if (selectedEngine.useDesktopUa) {
-                                    WebSourcingScripts.DESKTOP_CHROME_UA
-                                } else {
-                                    WebSourcingScripts.MOBILE_CHROME_UA
+                if (pageProgress in 1..99 || isInjecting) {
+                    LinearProgressIndicator(
+                        progress = { if (pageProgress in 1..99) pageProgress / 100f else 0.9f },
+                        color = MinimalPalette.Ivory,
+                        trackColor = MinimalPalette.SurfaceAlt,
+                        modifier = Modifier.fillMaxWidth().height(2.dp)
+                    )
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                val cm = CookieManager.getInstance()
+                                cm.setAcceptCookie(true)
+                                cm.setAcceptThirdPartyCookies(this, true)
+
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    databaseEnabled = true
+                                    loadWithOverviewMode = true
+                                    useWideViewPort = true
+                                    builtInZoomControls = true
+                                    displayZoomControls = false
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                    javaScriptCanOpenWindowsAutomatically = false
+                                    userAgentString = WebSourcingScripts.MOBILE_CHROME_UA
                                 }
-                            }
 
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                    pageProgress = newProgress
-                                }
-
-                                /**
-                                 * Silent Chrome-extension-grade fallback: whenever the user taps
-                                 * ANY camera/upload button on ANY e-commerce page, automatically
-                                 * supply our cropped product JPEG without opening the gallery!
-                                 */
-                                override fun onShowFileChooser(
-                                    webView: WebView?,
-                                    filePathCallback: ValueCallback<Array<Uri>>?,
-                                    fileChooserParams: FileChooserParams?
-                                ): Boolean {
-                                    filePathCallback?.onReceiveValue(arrayOf(subjectUri))
-                                    return true
-                                }
-                            }
-
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean {
-                                    val url = request?.url?.toString().orEmpty()
-                                    if (url.startsWith("http://") || url.startsWith("https://")) {
-                                        currentUrl = url
-                                        return false
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        pageProgress = newProgress
                                     }
-                                    // Block unwanted app-scheme hijacking popups inside webview
-                                    return true
-                                }
 
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    super.onPageFinished(view, url)
-                                    if (!url.isNullOrBlank()) currentUrl = url
-                                    if (view != null) {
-                                        view.postDelayed({
-                                            triggerInjection(view, selectedEngine, force = false)
-                                        }, 550L)
+                                    override fun onShowFileChooser(
+                                        webView: WebView?,
+                                        filePathCallback: ValueCallback<Array<Uri>>?,
+                                        fileChooserParams: FileChooserParams?
+                                    ): Boolean {
+                                        filePathCallback?.onReceiveValue(arrayOf(subjectUri))
+                                        onToast("已自动填入商品图")
+                                        return true
                                     }
                                 }
-                            }
 
-                            webViewRef = this
-                            loadUrl(selectedEngine.entryUrl)
-                        }
-                    }
-                )
-            }
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                        val url = request?.url?.toString() ?: return false
+                                        return !(url.startsWith("http://") || url.startsWith("https://"))
+                                    }
 
-            // Bottom quick action bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MinimalPalette.Surface)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                HubActionChip(
-                    icon = Icons.Default.Upload,
-                    label = "重传本图",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        webViewRef?.let { wv ->
-                            triggerInjection(wv, selectedEngine, force = true)
-                            onToast("已重新自动传图到 ${selectedEngine.label}")
-                        }
-                    }
-                )
-                HubActionChip(
-                    icon = Icons.Default.AutoAwesome,
-                    label = "AI 找款词",
-                    modifier = Modifier.weight(1f),
-                    onClick = { runAiKeywords() }
-                )
-                HubActionChip(
-                    icon = Icons.Default.Share,
-                    label = "转本机App",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        scope.launch {
-                            val saved = withContext(Dispatchers.IO) { saveSubjectToGallery(context, subjectFile) }
-                            if (saved != null) {
-                                onToast("已存相册第 1 张，可直接发给 1688/淘宝/拼多多")
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view, url)
+                                        val cur = activeWebEngine ?: return
+                                        if (view != null && WebSourcingScripts.shouldInjectAutoUpload(cur, url)) {
+                                            view.postDelayed({ triggerInjection(view, cur, force = false) }, 650L)
+                                        }
+                                    }
+                                }
+
+                                webViewRef = this
+                                loadUrl(engine.entryUrl)
                             }
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "image/jpeg"
-                                putExtra(Intent.EXTRA_STREAM, subjectUri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    )
+                }
+
+                // Bottom action strip for Mobile WebView
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MinimalPalette.Surface)
+                        .border(0.6.dp, MinimalPalette.Hairline)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HubActionChip(
+                        modifier = Modifier.weight(1f),
+                        icon = Icons.Default.Upload,
+                        label = "重新传图",
+                        highlighted = true,
+                        onClick = {
+                            val wv = webViewRef
+                            if (wv != null) {
+                                triggerInjection(wv, engine, force = true)
+                                onToast("正在自动上传商品图…")
                             }
-                            context.startActivity(Intent.createChooser(shareIntent, "发送单品图到 1688 / 淘宝 / 拼多多"))
                         }
-                    }
-                )
-                HubActionChip(
-                    icon = Icons.Default.OpenInBrowser,
-                    label = "浏览器",
-                    modifier = Modifier.weight(0.85f),
-                    onClick = {
-                        try {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
-                        } catch (_: Throwable) {
-                            onToast("无法打开外部浏览器")
-                        }
-                    }
-                )
+                    )
+                    HubActionChip(
+                        modifier = Modifier.weight(1f),
+                        icon = Icons.Default.Share,
+                        label = "系统分享",
+                        highlighted = false,
+                        onClick = { launchSystemImageShare() }
+                    )
+                }
             }
         }
     }
@@ -627,18 +826,21 @@ fun WebSourcingHubDialog(
     if (showKeywordsSheet) {
         Dialog(onDismissRequest = { showKeywordsSheet = false }) {
             Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = MinimalPalette.Surface,
-                border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(22.dp)),
+                color = MinimalPalette.Surface
             ) {
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
                         .padding(18.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("AI 跨境找款关键词", color = MinimalPalette.Ivory, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFFFBBF24), modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text("AI 全球搜款词", color = MinimalPalette.Ivory, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                         IconButton(modifier = Modifier.size(30.dp), onClick = { showKeywordsSheet = false }) {
                             Icon(Icons.Default.Close, contentDescription = "关闭", tint = MinimalPalette.Muted, modifier = Modifier.size(18.dp))
                         }
@@ -646,24 +848,28 @@ fun WebSourcingHubDialog(
                     Spacer(Modifier.height(10.dp))
                     when {
                         isLoadingKeywords -> {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 18.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MinimalPalette.Ivory)
                                 Spacer(Modifier.width(10.dp))
-                                Text("AI 正在提炼中 / 英 / 俄（Ozon）找款词…", color = MinimalPalette.Platinum, fontSize = 13.sp)
+                                Text("AI 正在分析单品材质与卖点…", color = MinimalPalette.Muted, fontSize = 13.sp)
                             }
                         }
                         keywordsError != null -> {
-                            Text(keywordsError!!, color = Color(0xFFFCA5A5), fontSize = 12.5.sp)
+                            Text(keywordsError!!, color = Color(0xFFF87171), fontSize = 13.sp)
                         }
                         keywordsResult != null -> {
-                            val r = keywordsResult!!
-                            if (r.summary.isNotEmpty()) {
-                                Text(r.summary, color = MinimalPalette.Platinum, fontSize = 12.5.sp)
-                                Spacer(Modifier.height(10.dp))
+                            val res = keywordsResult!!
+                            if (res.summary.isNotBlank()) {
+                                Text(res.summary, color = MinimalPalette.Platinum, fontSize = 13.sp)
+                                Spacer(Modifier.height(12.dp))
                             }
-                            KeywordGroup("国内 1688 / 淘宝", r.cnKeywords, context, onToast)
-                            KeywordGroup("英文 Amazon / Wayfair", r.enKeywords, context, onToast)
-                            KeywordGroup("俄语 Ozon / Wildberries", r.ruKeywords, context, onToast)
+                            KeywordGroup("中文搜款（1688 / 淘宝 / 拼多多）", res.cnKeywords, context, onToast)
+                            KeywordGroup("英文搜款（Amazon / Google / Wayfair）", res.enKeywords, context, onToast)
+                            KeywordGroup("俄文搜款（Ozon / Wildberries / Yandex）", res.ruKeywords, context, onToast)
                         }
                     }
                 }
@@ -685,10 +891,45 @@ fun WebSourcingHubDialog(
 }
 
 @Composable
+private fun NativeAppCard(
+    app: NativeSourcingApp,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = MinimalPalette.Surface,
+        border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp)) {
+            Text(
+                text = app.label,
+                color = MinimalPalette.Ivory,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = app.subtitle,
+                color = MinimalPalette.Muted,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun HubActionChip(
+    modifier: Modifier = Modifier,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
-    modifier: Modifier = Modifier,
+    highlighted: Boolean,
     onClick: () -> Unit
 ) {
     Surface(
@@ -696,19 +937,19 @@ private fun HubActionChip(
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(10.dp),
-        color = MinimalPalette.SurfaceAlt,
-        border = BorderStroke(0.7.dp, MinimalPalette.Hairline)
+        color = if (highlighted) MinimalPalette.Ivory else MinimalPalette.SurfaceAlt,
+        border = BorderStroke(0.7.dp, if (highlighted) MinimalPalette.Ivory else MinimalPalette.Hairline)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(icon, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(14.dp))
+            Icon(icon, contentDescription = null, tint = if (highlighted) MinimalPalette.Ink else MinimalPalette.Ivory, modifier = Modifier.size(14.dp))
             Spacer(Modifier.width(4.dp))
             Text(
                 text = label,
-                color = MinimalPalette.Ivory,
+                color = if (highlighted) MinimalPalette.Ink else MinimalPalette.Ivory,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
@@ -722,69 +963,71 @@ private fun HubActionChip(
 @Composable
 private fun KeywordGroup(
     title: String,
-    items: List<String>,
+    keywords: List<String>,
     context: Context,
     onToast: (String) -> Unit
 ) {
-    if (items.isEmpty()) return
+    if (keywords.isEmpty()) return
     Text(title, color = MinimalPalette.Muted, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
     Spacer(Modifier.height(6.dp))
-    items.forEach { kw ->
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 6.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .clickable {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("keyword", kw))
-                    onToast("已复制：$kw")
-                },
-            shape = RoundedCornerShape(10.dp),
-            color = MinimalPalette.SurfaceAlt,
-            border = BorderStroke(0.6.dp, MinimalPalette.Hairline)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        keywords.forEach { kw ->
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("搜款词", kw))
+                        onToast("已复制：$kw")
+                    },
+                shape = RoundedCornerShape(10.dp),
+                color = MinimalPalette.SurfaceAlt,
+                border = BorderStroke(0.6.dp, MinimalPalette.Hairline)
             ) {
-                Text(kw, color = MinimalPalette.Ivory, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
-                Icon(Icons.Default.ContentCopy, contentDescription = "复制", tint = MinimalPalette.Muted, modifier = Modifier.size(14.dp))
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(kw, color = MinimalPalette.Ivory, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Default.ContentCopy, contentDescription = "复制", tint = MinimalPalette.Muted, modifier = Modifier.size(14.dp))
+                }
             }
         }
     }
-    Spacer(Modifier.height(6.dp))
+    Spacer(Modifier.height(10.dp))
 }
 
 private fun encodeFileToCompactBase64(file: File, maxEdge: Int, quality: Int): String? {
-    val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
-    val longest = max(bmp.width, bmp.height)
-    val scaled = if (longest > maxEdge) {
-        val s = maxEdge.toFloat() / longest.toFloat()
-        Bitmap.createScaledBitmap(bmp, max(1, (bmp.width * s).roundToInt()), max(1, (bmp.height * s).roundToInt()), true)
+    val raw = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+    val scale = minOf(1f, maxEdge.toFloat() / max(1, max(raw.width, raw.height)).toFloat())
+    val scaled = if (scale < 0.99f) {
+        Bitmap.createScaledBitmap(raw, max(1, (raw.width * scale).roundToInt()), max(1, (raw.height * scale).roundToInt()), true)
     } else {
-        bmp
+        raw
     }
     return try {
         val baos = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
         Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
     } finally {
-        if (scaled !== bmp) scaled.recycle()
-        bmp.recycle()
+        if (scaled !== raw) scaled.recycle()
+        raw.recycle()
     }
 }
 
 private fun saveSubjectToGallery(context: Context, subjectFile: File): Uri? {
-    return try {
-        val cv = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "PhotoMatch_Find_${System.currentTimeMillis()}.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/PhotoMatch")
-            }
+    val name = "PhotoMatch_Search_${System.currentTimeMillis()}.jpg"
+    val values = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, name)
+        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/PhotoMatch")
         }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
+    }
+    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+    return try {
         context.contentResolver.openOutputStream(uri)?.use { out ->
             subjectFile.inputStream().use { it.copyTo(out) }
         }

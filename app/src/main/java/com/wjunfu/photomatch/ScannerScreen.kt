@@ -475,11 +475,7 @@ fun ScannerTabContent(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (aiConfig.isConfigured) {
-                            "纯白保红章 · ${aiConfig.model}"
-                        } else {
-                            "纯白黑字保红章 · 内容转电子图/PDF"
-                        },
+                        text = "拍完即出高清扫描件 · 白底黑字保红章",
                         color = MinimalPalette.Muted,
                         fontSize = 11.5.sp,
                         maxLines = 1,
@@ -488,76 +484,38 @@ fun ScannerTabContent(
                 }
             }
 
-            // History Pill
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable {
-                        historyRecords = ScanHistoryStore.loadAll(context)
-                        showHistoryDialog = true
-                    },
-                shape = RoundedCornerShape(10.dp),
-                color = MinimalPalette.Surface,
-                border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.History,
-                        contentDescription = null,
-                        tint = MinimalPalette.Platinum,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Spacer(Modifier.width(3.dp))
-                    Text(
-                        text = if (historyRecords.isEmpty()) "历史" else "历史 ${historyRecords.size}",
-                        color = MinimalPalette.Ivory,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-
-            Spacer(Modifier.width(6.dp))
-
-            // Free Cloud AI Config Pill
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { showAiConfigDialog = true },
-                shape = RoundedCornerShape(10.dp),
-                color = MinimalPalette.Surface,
-                border = BorderStroke(
-                    0.8.dp,
-                    if (aiConfig.isConfigured) Color(0x6634D399) else MinimalPalette.Hairline
-                )
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = if (aiConfig.isConfigured) MinimalPalette.ReadyDot else MinimalPalette.Platinum,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (aiConfig.isConfigured) "AI 已连" else "免费 AI",
-                        color = MinimalPalette.Ivory,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-
+            // Discreet secondary action: Text/Contract OCR & History (stays completely out of the way of daily scanning)
             if (pages.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = !isProcessing) {
+                            convertActivePageToElectronicContract(preferCloudAi = true)
+                        },
+                    shape = RoundedCornerShape(10.dp),
+                    color = MinimalPalette.Surface,
+                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Description,
+                            contentDescription = null,
+                            tint = MinimalPalette.Platinum,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "转文字",
+                            color = MinimalPalette.Ivory,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
                 Spacer(Modifier.width(6.dp))
                 Surface(
                     modifier = Modifier
@@ -579,141 +537,131 @@ fun ScannerTabContent(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                     )
                 }
+            } else if (historyRecords.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            historyRecords = ScanHistoryStore.loadAll(context)
+                            showHistoryDialog = true
+                        },
+                    shape = RoundedCornerShape(10.dp),
+                    color = MinimalPalette.Surface,
+                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = null,
+                            tint = MinimalPalette.Platinum,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "文字记录",
+                            color = MinimalPalette.Ivory,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             }
         }
 
         if (pages.isEmpty()) {
-            // === SCANNER HOME VIEW ===
-            Column(
+            // === ULTRA-CLEAN SCANNER HOME: 1 TAP TO SHOOT, INSTANT SCAN OUTPUT ===
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = 86.dp)
+                    .fillMaxWidth()
+                    .padding(bottom = 86.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(26.dp))
+                        .clip(RoundedCornerShape(28.dp))
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(Color(0xFF17171C), Color(0xFF101013))
                             )
                         )
-                        .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(26.dp))
-                        .padding(horizontal = 20.dp, vertical = 24.dp)
+                        .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(28.dp))
+                        .padding(horizontal = 22.dp, vertical = 32.dp)
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        ScannerMark(modifier = Modifier.size(56.dp))
-                        Spacer(Modifier.height(14.dp))
+                        ScannerMark(modifier = Modifier.size(64.dp))
+                        Spacer(Modifier.height(18.dp))
                         Text(
-                            text = "拍合同 · 秒出高清电子件",
+                            text = "拍照直接出扫描件",
                             color = MinimalPalette.Ivory,
-                            fontSize = 19.sp,
+                            fontSize = 21.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = (-0.2).sp,
                             maxLines = 1
                         )
-                        Spacer(Modifier.height(5.dp))
+                        Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "纯白黑字保红章 · 一键识别内容重排全新图/PDF",
+                            text = "自动切边拉平 · 去阴影提纯白 · 清晰黑字保红章",
                             color = MinimalPalette.Muted,
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(Modifier.height(20.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        Spacer(Modifier.height(26.dp))
+                        Button(
+                            modifier = Modifier.fillMaxWidth().height(54.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MinimalPalette.Ivory,
+                                contentColor = MinimalPalette.Ink
+                            ),
+                            onClick = { requestCamera("SCAN") }
                         ) {
-                            Button(
-                                modifier = Modifier.weight(1f).height(50.dp),
-                                shape = RoundedCornerShape(14.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MinimalPalette.Ivory,
-                                    contentColor = MinimalPalette.Ink
-                                ),
-                                onClick = { requestCamera("SCAN") }
-                            ) {
-                                Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("拍合同/文件", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(19.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("拍照扫描", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = MinimalPalette.SurfaceAlt,
+                                contentColor = MinimalPalette.Ivory
+                            ),
+                            onClick = {
+                                nextActionMode = "SCAN"
+                                pickDocImagesLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
                             }
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f).height(50.dp),
-                                shape = RoundedCornerShape(14.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = MinimalPalette.SurfaceAlt,
-                                    contentColor = MinimalPalette.Ivory
-                                ),
-                                onClick = {
-                                    nextActionMode = "SCAN"
-                                    pickDocImagesLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                }
-                            ) {
-                                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("相册导入", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
-                            }
+                        ) {
+                            Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(7.dp))
+                            Text("从相册导入（支持多张）", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                         }
                     }
                 }
-
-                Spacer(Modifier.height(14.dp))
-
-                // 2x2 Practical Daily Tools Grid
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ScannerToolTile(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Default.Description,
-                        title = "内容转电子合同",
-                        subtitle = "识别改字 → 图/PDF",
-                        onClick = {
-                            nextActionMode = "CONTRACT_CONVERT"
-                            pickDocImagesLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        }
-                    )
-                    ScannerToolTile(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Default.Badge,
-                        title = "证件 1:1 拼图",
-                        subtitle = "A4 防盗水印",
-                        onClick = { showIdCardDialog = true }
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ScannerToolTile(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Default.PictureAsPdf,
-                        title = "PDF 工具箱",
-                        subtitle = "转图 · 合并 · 拆分",
-                        onClick = { showPdfToolboxDialog = true }
-                    )
-                    ScannerToolTile(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Default.AutoAwesome,
-                        title = if (aiConfig.isConfigured) "云端 AI 已启用" else "AMD 免费思考模型",
-                        subtitle = if (aiConfig.isConfigured) aiConfig.model else "DeepSeek-V4.1 · GLM-5.3",
-                        onClick = { showAiConfigDialog = true }
-                    )
-                }
             }
         } else {
-            // === ACTIVE CONTRACT / DOCUMENT STUDIO VIEW ===
+            // === INSTANT SCANNED FILE PREVIEW & ONE-TAP SHARE ===
             val activePage = pages.getOrNull(activeIndex) ?: pages.first()
+            val dailyFilters = listOf(
+                ScanFilter.HD_CONTRACT to "高清扫描",
+                ScanFilter.BW_PRINT to "黑白文档",
+                ScanFilter.ORIGINAL to "原图拉平"
+            )
 
-            // Main scanned contract preview canvas
+            // Main scanned document preview canvas
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -730,7 +678,7 @@ fun ScannerTabContent(
                         .diskCacheKey("${activePage.id}_${activePage.renderVersion}")
                         .crossfade(false)
                         .build(),
-                    contentDescription = "高清电子件预览",
+                    contentDescription = "高清扫描成品预览",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
@@ -745,8 +693,9 @@ fun ScannerTabContent(
                     shape = RoundedCornerShape(100.dp),
                     color = Color(0xCC09090B)
                 ) {
+                    val filterTitle = dailyFilters.firstOrNull { it.first == activePage.filter }?.second ?: activePage.filter.label
                     Text(
-                        text = "第 ${activeIndex + 1} / ${pages.size} 页 · ${activePage.filter.label}",
+                        text = "第 ${activeIndex + 1} / ${pages.size} 页 · $filterTitle",
                         color = MinimalPalette.Ivory,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -796,97 +745,63 @@ fun ScannerTabContent(
 
             Spacer(Modifier.height(10.dp))
 
-            // Primary Contract Conversion CTA + Secondary Quick Actions
+            // Single clean row: 3 essential scan modes + 1-tap Quad trim (only tap if auto-crop needs tweak)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Highlighted Primary CTA: Recognize Content -> Re-typeset Brand-New Electronic Image / Vector PDF / Word
-                Surface(
-                    modifier = Modifier
-                        .weight(1.45f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(enabled = !isProcessing) {
-                            convertActivePageToElectronicContract(preferCloudAi = true)
-                        },
-                    shape = RoundedCornerShape(12.dp),
-                    color = MinimalPalette.Ivory
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MinimalPalette.Ink, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = if (aiConfig.isConfigured) "AI 转电子合同" else "识别转电子合同",
-                            color = MinimalPalette.Ink,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-
-                ScannerMiniAction(
-                    modifier = Modifier.weight(0.75f),
-                    icon = Icons.Default.Crop,
-                    label = "切边",
-                    onClick = { showQuadDialog = true }
-                )
-                ScannerMiniAction(
-                    modifier = Modifier.weight(0.75f),
-                    icon = Icons.Default.Draw,
-                    label = "签名",
-                    onClick = { showSignatureDialog = true }
-                )
-                ScannerMiniAction(
-                    modifier = Modifier.weight(0.75f),
-                    icon = Icons.Default.VerifiedUser,
-                    label = "水印",
-                    onClick = { showWatermarkDialog = true }
-                )
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            // Clean 4-mode document enhancement bar (default: 高清电子件)
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                itemsIndexed(ScanFilter.entries) { _, filter ->
+                dailyFilters.forEach { (filter, label) ->
                     val selected = activePage.filter == filter
                     Surface(
                         modifier = Modifier
+                            .weight(1f)
                             .clip(RoundedCornerShape(100.dp))
                             .clickable(enabled = !isProcessing) {
                                 if (!selected) {
                                     updateActivePage(
                                         transform = { it.copy(filter = filter) },
-                                        label = "正在应用「${filter.label}」…"
+                                        label = "正在切换「$label」…"
                                     )
                                 }
                             },
                         shape = RoundedCornerShape(100.dp),
-                        color = if (selected) MinimalPalette.SurfaceAlt else MinimalPalette.Bg,
+                        color = if (selected) MinimalPalette.Ivory else MinimalPalette.SurfaceAlt,
                         border = BorderStroke(
-                            if (selected) 1.dp else 0.7.dp,
+                            0.8.dp,
                             if (selected) MinimalPalette.Ivory else MinimalPalette.Hairline
                         )
                     ) {
-                        Text(
-                            text = filter.label,
-                            color = if (selected) MinimalPalette.Ivory else MinimalPalette.Muted,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
+                        Box(
+                            modifier = Modifier.padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) MinimalPalette.Ink else MinimalPalette.Platinum,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(100.dp))
+                        .clickable(enabled = !isProcessing) { showQuadDialog = true },
+                    shape = RoundedCornerShape(100.dp),
+                    color = MinimalPalette.Surface,
+                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Crop, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("微调切边", color = MinimalPalette.Ivory, fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -977,7 +892,7 @@ fun ScannerTabContent(
 
             Spacer(Modifier.height(10.dp))
 
-            // Primary Export Bar for Original HD Electronic Scan (leaves 76dp clearance for bottom tab dock)
+            // Primary Export Bar: Save HD Image + One-Tap Share/Export PDF
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -985,9 +900,9 @@ fun ScannerTabContent(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedButton(
-                    modifier = Modifier.weight(1f).height(48.dp),
+                    modifier = Modifier.weight(1f).height(50.dp),
                     enabled = !isProcessing,
-                    shape = RoundedCornerShape(13.dp),
+                    shape = RoundedCornerShape(14.dp),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     border = BorderStroke(0.8.dp, MinimalPalette.Hairline),
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -996,7 +911,7 @@ fun ScannerTabContent(
                     ),
                     onClick = {
                         isProcessing = true
-                        processingLabel = "正在保存原版高清图…"
+                        processingLabel = "正在保存高清扫描图…"
                         scope.launch {
                             val saved = withContext(Dispatchers.IO) {
                                 var cnt = 0
@@ -1005,7 +920,7 @@ fun ScannerTabContent(
                                     val bmp = BitmapFactory.decodeFile(p.renderedPath)
                                     if (bmp != null) {
                                         try {
-                                            if (PdfToolbox.saveBitmapToGallery(context, bmp, "HDContract_${ts}_p${idx + 1}") != null) {
+                                            if (PdfToolbox.saveBitmapToGallery(context, bmp, "Scan_${ts}_p${idx + 1}") != null) {
                                                 cnt++
                                             }
                                         } finally {
@@ -1016,19 +931,19 @@ fun ScannerTabContent(
                                 cnt
                             }
                             isProcessing = false
-                            onToast("已保存 $saved 页原版高清电子件到相册")
+                            onToast("已保存 $saved 页高清扫描件到相册")
                         }
                     }
                 ) {
                     Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text("存高清图", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+                    Text("存高清图", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                 }
 
                 Button(
-                    modifier = Modifier.weight(1.35f).height(48.dp),
+                    modifier = Modifier.weight(1.35f).height(50.dp),
                     enabled = !isProcessing,
-                    shape = RoundedCornerShape(13.dp),
+                    shape = RoundedCornerShape(14.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MinimalPalette.Ivory,
@@ -1036,14 +951,14 @@ fun ScannerTabContent(
                     ),
                     onClick = {
                         isProcessing = true
-                        processingLabel = "正在生成高清电子 PDF…"
+                        processingLabel = "正在生成高清 PDF…"
                         scope.launch {
                             val pdfFile = withContext(Dispatchers.IO) {
                                 val bmps = pages.mapNotNull { BitmapFactory.decodeFile(it.renderedPath) }
                                 try {
                                     if (bmps.isEmpty()) return@withContext null
                                     val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-                                    val out = File(dir, "HDContract_${System.currentTimeMillis()}.pdf")
+                                    val out = File(dir, "Scan_${System.currentTimeMillis()}.pdf")
                                     PdfToolbox.imagesToPdf(bmps, out)
                                 } finally {
                                     bmps.forEach { it.recycle() }
@@ -1051,16 +966,16 @@ fun ScannerTabContent(
                             }
                             isProcessing = false
                             if (pdfFile != null) {
-                                PdfToolbox.shareFile(context, pdfFile, "application/pdf", "导出高清 PDF 发微信")
+                                PdfToolbox.shareFile(context, pdfFile, "application/pdf", "分享高清扫描 PDF")
                             } else {
                                 onToast("PDF 生成失败")
                             }
                         }
                     }
                 ) {
-                    Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("原版 PDF 发微信", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("导出 / 分享 PDF", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                 }
             }
         }

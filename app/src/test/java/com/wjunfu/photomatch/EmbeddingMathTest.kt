@@ -196,33 +196,28 @@ class EmbeddingMathTest {
     }
 
     @Test
-    fun siglipInt8PackingAndDualBackboneRescueRealShotPhoto() {
-        val sigQuery = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.SIGLIP_DIM) { i -> if (i % 5 == 0) 1f else 0.1f })
-        val sigOther = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.SIGLIP_DIM) { i -> if (i % 5 == 2) 1f else 0.05f })
-        val packed = EmbeddingMath.packFloatListInt8(listOf(sigQuery, sigOther))
-        val unpacked = EmbeddingMath.unpackFloatListInt8(packed)
-        assertEquals(2, unpacked.size)
-        assertTrue(EmbeddingMath.cosineSimilarity(sigQuery, unpacked[0]) > 0.998f)
-
-        // Simulate white-bg query vs warm-lit real-shot photo: DINOv3 is moderate (0.50), but SigLIP 2 locks strongly!
+    fun singleCoreDinoStage1AndZeroColorShapeModePrioritizeProductOverColor() {
+        assertEquals(0f, SearchMode.SHAPE.colorWeight, 1e-6f)
         val dinoQuery = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 1f else 0f })
-        val dinoMod = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 0.50f else if (it == 1) 0.866f else 0f })
-        val dinoDecoy = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 0.62f else if (it == 2) 0.78f else 0f })
+        val dinoRight = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 0.94f else if (it == 1) 0.34f else 0f })
+        val dinoWrong = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 0.72f else if (it == 2) 0.69f else 0f })
+        val redHist = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.COLOR_HIST_SIZE) { if (it == 0) 1f else 0f })
+        val blueHist = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.COLOR_HIST_SIZE) { if (it == 12) 1f else 0f })
 
-        val realShot = IndexedPhoto(1L, "u1", "real_showroom.jpg", "实拍", "", 1L, dinoMod, siglipVectors = listOf(sigQuery))
-        val decoy = IndexedPhoto(2L, "u2", "wrong_studio.jpg", "网图", "", 2L, dinoDecoy, siglipVectors = listOf(sigOther))
+        val sameShapeDiffColor = IndexedPhoto(1L, "u1", "same_shape_blue.jpg", "实拍", "", 1L, dinoRight, colorHist = blueHist)
+        val wrongShapeSameColor = IndexedPhoto(2L, "u2", "wrong_shape_red.jpg", "展厅", "", 2L, dinoWrong, colorHist = redHist)
 
         val ranked = EmbeddingMath.rankTopK(
             query = dinoQuery,
-            candidates = listOf(decoy, realShot),
+            candidates = listOf(wrongShapeSameColor, sameShapeDiffColor),
             topK = 5,
             minScore = 0.20f,
-            querySiglipVectors = listOf(sigQuery),
+            queryColor = redHist,
             mode = SearchMode.SHAPE
         )
         assertEquals(2, ranked.size)
-        assertEquals("SigLIP 2 should rescue the real-shot photo above the studio decoy", 1L, ranked[0].photo.mediaId)
-        assertTrue(ranked[0].siglipScore > 0.90f)
+        assertEquals("SHAPE mode must ignore color and rank same-shape product #1", 1L, ranked[0].photo.mediaId)
+        assertTrue(ranked[0].score > ranked[1].score + 0.15f)
     }
 
     @Test
@@ -295,19 +290,19 @@ class EmbeddingMathTest {
     }
 
     @Test
-    fun webSourcingScriptsRespectsGuardsAndBuildsValidPayloads() {
-        assertTrue(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.ALIBABA_1688, "https://www.1688.com/"))
-        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.ALIBABA_1688, "https://s.1688.com/youyuan/index.htm?tab=imageSearch"))
-        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.TAOBAO, "https://login.taobao.com/member/login.jhtml"))
-        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.GOOGLE_LENS, "https://www.google.com/sorry/index"))
-        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/showcaptcha"))
-        assertTrue(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/images/"))
-        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/images/search?cbir_id=123"))
-
+    fun webSourcingScriptsAreStrictlyMobileUaAndRespectGuards() {
+        // Every built-in fallback engine MUST stay mobile portrait (never force cramped PC desktop UA!)
         for (eng in SourcingEngine.entries) {
+            assertFalse("Engine $eng must use mobile UA", eng.useDesktopUa)
             val js = WebSourcingScripts.buildAutoUploadScript(eng, "AAAA")
             assertTrue("Script for $eng should embed base64 payload", js.contains("AAAA"))
         }
+        assertTrue(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.BING, "https://www.bing.com/images"))
+        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.BING, "https://www.bing.com/images/search?iss=sbiupload"))
+        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/showcaptcha"))
+        assertTrue(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/images/"))
+        assertFalse(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.YANDEX, "https://yandex.com/images/search?cbir_id=123"))
+        assertTrue(WebSourcingScripts.shouldInjectAutoUpload(SourcingEngine.AIPRICE, "https://www.aiprice.com/en/img/search"))
     }
 
     @Test
@@ -329,127 +324,9 @@ class EmbeddingMathTest {
     }
 
     @Test
-    fun cutoutCompositeErasesRoomBackgroundAndShapeSignatureIgnoresColorAndRoom() {
-        val sz = ProductShapeMath.SHAPE_GRID
-        // Build a synthetic wide low sofa silhouette (x in 16..111, y in 52..100) vs a tall narrow chair (x in 46..82, y in 16..112)
-        val sofaMask = FloatArray(sz * sz)
-        val chairMask = FloatArray(sz * sz)
-        for (y in 0 until sz) {
-            for (x in 0 until sz) {
-                if (x in 16..111 && y in 52..100) sofaMask[y * sz + x] = 1f
-                if (x in 46..82 && y in 16..112) chairMask[y * sz + x] = 1f
-            }
-        }
-        // Photo A: Cream sofa inside DARK WARM showroom (dark brown floor/walls)
-        val sofaWarmRoom = IntArray(sz * sz) { i ->
-            if (sofaMask[i] > 0.5f) 0xFFE8DFD0.toInt() else 0xFF3A281A.toInt()
-        }
-        // Photo B: Exact same sofa in DARK BLUE fabric inside BRIGHT WHITE studio
-        val sofaWhiteStudio = IntArray(sz * sz) { i ->
-            if (sofaMask[i] > 0.5f) 0xFF28466E.toInt() else 0xFFFFFFFF.toInt()
-        }
-        // Photo C: Tall narrow chair inside the EXACT SAME DARK WARM showroom as Photo A!
-        val chairSameWarmRoom = IntArray(sz * sz) { i ->
-            if (chairMask[i] > 0.5f) 0xFFE8DFD0.toInt() else 0xFF3A281A.toInt()
-        }
-
-        val isoSofaA = ProductShapeMath.compositeCutoutOnStudioBg(sofaWarmRoom, sz, sz, sofaMask, sz, sz)
-        val isoSofaB = ProductShapeMath.compositeCutoutOnStudioBg(sofaWhiteStudio, sz, sz, sofaMask, sz, sz)
-        val isoChairC = ProductShapeMath.compositeCutoutOnStudioBg(chairSameWarmRoom, sz, sz, chairMask, sz, sz)
-
-        // Verify background corner pixel is physically erased to uniform #F2F2F2 regardless of original room!
-        val studioPx = (0xFF shl 24) or (ProductShapeMath.STUDIO_BG_R shl 16) or (ProductShapeMath.STUDIO_BG_G shl 8) or ProductShapeMath.STUDIO_BG_B
-        assertEquals(studioPx, isoSofaA[0])
-        assertEquals(studioPx, isoSofaB[0])
-        assertEquals(studioPx, isoChairC[0])
-
-        val sigA = ProductShapeMath.computeShapeSignature(isoSofaA, sofaMask, sz)
-        val sigB = ProductShapeMath.computeShapeSignature(isoSofaB, sofaMask, sz)
-        val sigChair = ProductShapeMath.computeShapeSignature(isoChairC, chairMask, sz)
-
-        val sameShapeDiffColorAndRoom = EmbeddingMath.cosineSimilarity(sigA, sigB)
-        val diffShapeSameRoomAndColor = EmbeddingMath.cosineSimilarity(sigA, sigChair)
-        assertTrue(
-            "Same sofa shape across different color & room ($sameShapeDiffColorAndRoom) must decisively beat different chair shape in same room ($diffShapeSameRoomAndColor)",
-            sameShapeDiffColorAndRoom > diffShapeSameRoomAndColor + 0.25f
-        )
-
-        // Verify foreground-only HSV ignores the dark brown showroom background completely
-        val fgHist = EmbeddingMath.computeHsvHistogram(sofaWarmRoom, sz, sz, foregroundMask = sofaMask)
-        val fgStudioHist = EmbeddingMath.computeHsvHistogram(
-            IntArray(sz * sz) { i -> if (sofaMask[i] > 0.5f) 0xFFE8DFD0.toInt() else 0xFF00FF00.toInt() },
-            sz, sz, foregroundMask = sofaMask
-        )
-        assertTrue("Foreground HSV must ignore room background", EmbeddingMath.cosineSimilarity(fgHist, fgStudioHist) > 0.999f)
-    }
-
-    @Test
-    fun extractDinoV3WithForegroundMaskEliminatesBackgroundPatchLeakage() {
-        val grid = 14
-        val dim = EmbeddingMath.DINO_DIM
-        val totalTokens = EmbeddingMath.DINO_PATCH_OFFSET + grid * grid
-        val tokens = FloatArray(totalTokens * dim)
-        tokens[0] = 1f // CLS on dim 0
-
-        val maskGrid = FloatArray(grid * grid)
-        for (p in 0 until grid * grid) {
-            val r = p / grid
-            val c = p % grid
-            val base = (EmbeddingMath.DINO_PATCH_OFFSET + p) * dim
-            if (r in 4..9 && c in 4..9) {
-                tokens[base] = 1f // product patch on dim 0
-                maskGrid[p] = 1f
-            } else {
-                // Background patches poisoned on dim 50 (room wall)
-                tokens[base + 50] = 1f
-                maskGrid[p] = 0f
-            }
-        }
-        val ext = EmbeddingMath.extractDinoV3Features(
-            flatTokens = tokens,
-            gridSize = grid,
-            buildSubRegions = true,
-            buildLocalPatches = true,
-            foregroundOnlyForQuery = false,
-            foregroundMaskGrid = maskGrid
-        )
-        // Room wall dimension 50 must have ZERO leakage into patchSummary and localPatches!
-        assertEquals(0f, ext.patchSummary384[50], 1e-5f)
-        assertNotNull(ext.localPatches)
-        for (patch in ext.localPatches!!.patches) {
-            assertEquals(0f, patch[50], 1e-5f)
-        }
-    }
-
-    @Test
-    fun shapeModeUsesZeroColorAndPrioritizesMatchingSilhouetteOverDecoy() {
-        assertEquals(0f, SearchMode.SHAPE.colorWeight, 1e-6f)
-        val vSame = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.DINO_GLOBAL_DIM) { if (it == 0) 1f else 0f })
-        val shapeQuery = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.SHAPE_SIG_DIM) { if (it < 32) 1f else 0f })
-        val shapeWrong = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.SHAPE_SIG_DIM) { if (it >= 96) 1f else 0f })
-        val redHist = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.COLOR_HIST_SIZE) { if (it == 0) 1f else 0f })
-        val blueHist = EmbeddingMath.l2Normalize(FloatArray(EmbeddingMath.COLOR_HIST_SIZE) { if (it == 12) 1f else 0f })
-
-        val rightShapeDiffColor = IndexedPhoto(1L, "u1", "same_shape_blue.jpg", "实拍", "", 1L, vSame, colorHist = blueHist, shapeSignatures = listOf(shapeQuery))
-        val wrongShapeSameColor = IndexedPhoto(2L, "u2", "wrong_shape_red.jpg", "展厅", "", 2L, vSame, colorHist = redHist, shapeSignatures = listOf(shapeWrong))
-
-        val ranked = EmbeddingMath.rankTopK(
-            query = vSame,
-            candidates = listOf(wrongShapeSameColor, rightShapeDiffColor),
-            topK = 5,
-            minScore = 0.10f,
-            queryColor = redHist,
-            queryShapeSignatures = listOf(shapeQuery),
-            mode = SearchMode.SHAPE
-        )
-        assertEquals(1L, ranked[0].photo.mediaId)
-        assertTrue(ranked[0].score > ranked[1].score + 0.25f)
-    }
-
-    @Test
     fun compareSemVerHandlesMajorBump() {
-        assertTrue(EmbeddingMath.compareSemVer("v3.1.0", "3.0.0") > 0)
-        assertEquals(0, EmbeddingMath.compareSemVer("v3.1.0", "3.1.0"))
-        assertTrue(EmbeddingMath.compareSemVer("v3.0.0", "3.1.0") < 0)
+        assertTrue(EmbeddingMath.compareSemVer("v4.0.0", "3.1.0") > 0)
+        assertEquals(0, EmbeddingMath.compareSemVer("v4.0.0", "4.0.0"))
+        assertTrue(EmbeddingMath.compareSemVer("v3.1.0", "4.0.0") < 0)
     }
 }

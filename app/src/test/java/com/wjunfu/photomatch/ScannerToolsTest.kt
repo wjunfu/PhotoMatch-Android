@@ -95,6 +95,26 @@ class ScannerToolsTest {
     }
 
     @Test
+    fun hdContract_preservesNaturalWarmWoodPhotoWithoutFalseRedTint() {
+        val w = 96
+        val h = 96
+        val pixels = IntArray(w * h) { rgb(240, 240, 238) }
+        // Warm tan wood table photo embedded inside a contract (R=206, G=170, B=130)
+        for (y in 30..50) {
+            for (x in 30..50) {
+                pixels[y * w + x] = rgb(206, 170, 130)
+            }
+        }
+        val out = ScannerEngine.applyScanFilterPixels(pixels, w, h, ScanFilter.HD_CONTRACT)
+        val woodPx = out[40 * w + 40]
+        val r = (woodPx ushr 16) and 0xFF
+        val g = (woodPx ushr 8) and 0xFF
+        val b = woodPx and 0xFF
+        assertTrue("Embedded warm wood photo must keep G noticeably above B (not turn crimson red: R=$r G=$g B=$b)", g > b + 20)
+        assertTrue("Embedded warm wood photo must keep natural brightness (G=$g)", g > 130)
+    }
+
+    @Test
     fun eraseColorInk_removesBlueAndRedHandwritingKeepsBlackPrint() {
         val w = 96
         val h = 96

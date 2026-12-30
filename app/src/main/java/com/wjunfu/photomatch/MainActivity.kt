@@ -335,9 +335,9 @@ private fun PhotoMatchScreen(
     ) {
         if (features.localPatches == null || stage1Matches.size <= 1) return
 
-        // Stage 2: High-res 256x256 (16x16) MNN Sub-Object Presence + 2D Geometry Verification (Top-52)
+        // Stage 2: High-res 256x256 (16x16) MNN Sub-Object Presence + 2D Geometry Verification
         isReranking = true
-        searchStageLabel = "双核检出同款外形中…"
+        searchStageLabel = "局部外形精细比对中…"
         val stage2 = engine.rerankCandidates(
             queryFeatures = features,
             candidates = stage1Matches,
@@ -363,8 +363,6 @@ private fun PhotoMatchScreen(
                     topK = ImageEmbeddingEngine.STAGE2_QE_LIMIT,
                     minScore = minScore,
                     queryColor = features.colorHist,
-                    querySiglipVectors = features.siglipVectors,
-                    queryShapeSignatures = features.shapeSignatures,
                     galleryMean = galleryMean,
                     mode = mode,
                     excludeMediaIds = excludeIds + alreadyEvaluated
@@ -440,8 +438,6 @@ private fun PhotoMatchScreen(
                         extraQueryVectors = extraViews,
                         queryPatchSummary384 = features.patchSummary384,
                         extraQueryPatchSummaries384 = features.extraPatchSummaries384,
-                        querySiglipVectors = features.siglipVectors,
-                        queryShapeSignatures = features.shapeSignatures,
                         galleryMean = mean,
                         mode = mode,
                         excludeMediaIds = excludeIds
@@ -509,8 +505,6 @@ private fun PhotoMatchScreen(
                         extraQueryVectors = extraViews,
                         queryPatchSummary384 = extracted.patchSummary384,
                         extraQueryPatchSummaries384 = extracted.extraPatchSummaries384,
-                        querySiglipVectors = extracted.siglipVectors,
-                        queryShapeSignatures = extracted.shapeSignatures,
                         galleryMean = mean,
                         mode = searchMode,
                         excludeMediaIds = excludeIds
@@ -1144,22 +1138,21 @@ private fun PhotoMatchScreen(
                         ) {
                             AsyncImage(
                                 model = queryUri,
-                                contentDescription = "目标图",
+                                contentDescription = "目标图（点此框选商品）",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .size(54.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .border(0.6.dp, MinimalPalette.Hairline, RoundedCornerShape(12.dp))
+                                    .border(0.8.dp, MinimalPalette.Hairline, RoundedCornerShape(12.dp))
+                                    .clickable { showCropDialog = true }
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 val angleSuffix = if (extraAngleUris.isNotEmpty()) " · ${1 + extraAngleUris.size}图联合" else ""
                                 val cropTag = when {
-                                    !queryCrop.isFullFrame() && queryFeatures?.didEraseBackground == true -> "已框选并抠除背景$angleSuffix"
-                                    !queryCrop.isFullFrame() -> "已框选主体$angleSuffix"
-                                    queryFeatures?.didEraseBackground == true -> "已自动抠除背景 · 纯外形$angleSuffix"
-                                    queryFeatures?.autoDetectedBox != null -> "自动锁主体$angleSuffix"
-                                    else -> "主产品外形$angleSuffix"
+                                    !queryCrop.isFullFrame() -> "已框选商品主体$angleSuffix"
+                                    queryFeatures?.autoDetectedBox != null -> "已自动锁定主体$angleSuffix"
+                                    else -> "智能局部外形$angleSuffix"
                                 }
                                 Text(
                                     text = cropTag,
@@ -1173,10 +1166,10 @@ private fun PhotoMatchScreen(
                                 val hasZoomVerified = results.any { it.isZoomVerified }
                                 val hasReranked = results.any { it.isReranked }
                                 val sub = when {
-                                    isSearching -> "AI 自动抠除房间背景 · 提取纯外形…"
-                                    isReranking -> "找到 ${results.size} 张 · ${searchStageLabel.ifBlank { "纯外形结构精排中…" }}"
-                                    hasZoomVerified -> "找到 ${results.size} 张 · 去背景纯外形终审完成"
-                                    hasReranked -> "找到 ${results.size} 张 · 已完成去背景外形检出"
+                                    isSearching -> "DINOv3 提取商品外形特征…"
+                                    isReranking -> "找到 ${results.size} 张 · ${searchStageLabel.ifBlank { "局部外形精排中…" }}"
+                                    hasZoomVerified -> "找到 ${results.size} 张 · 贴脸外形复核完成"
+                                    hasReranked -> "找到 ${results.size} 张 · 局部外形比对完成"
                                     else -> "找到 ${results.size} 张 · ${searchMs}ms"
                                 }
                                 Text(sub, color = MinimalPalette.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1218,16 +1211,28 @@ private fun PhotoMatchScreen(
                                         .clip(RoundedCornerShape(10.dp))
                                         .clickable { showCropDialog = true },
                                     shape = RoundedCornerShape(10.dp),
-                                    color = MinimalPalette.SurfaceAlt,
-                                    border = BorderStroke(0.8.dp, MinimalPalette.Hairline)
+                                    color = if (queryCrop.isFullFrame()) MinimalPalette.Ivory else MinimalPalette.SurfaceAlt,
+                                    border = BorderStroke(0.8.dp, if (queryCrop.isFullFrame()) MinimalPalette.Ivory else MinimalPalette.Hairline)
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(Icons.Default.Crop, contentDescription = null, tint = MinimalPalette.Ivory, modifier = Modifier.size(14.dp))
+                                        Icon(
+                                            Icons.Default.Crop,
+                                            contentDescription = null,
+                                            tint = if (queryCrop.isFullFrame()) MinimalPalette.Ink else MinimalPalette.Ivory,
+                                            modifier = Modifier.size(14.dp)
+                                        )
                                         Spacer(Modifier.width(3.dp))
-                                        Text("框选", color = MinimalPalette.Ivory, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+                                        Text(
+                                            text = "框选商品",
+                                            color = if (queryCrop.isFullFrame()) MinimalPalette.Ink else MinimalPalette.Ivory,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
                                     }
                                 }
                                 Spacer(Modifier.width(2.dp))
@@ -1585,9 +1590,14 @@ private fun PhotoMatchScreen(
     }
 
     if (showCropDialog && queryUri != null) {
+        val suggestedCrop = if (!queryCrop.isFullFrame()) {
+            queryCrop
+        } else {
+            queryFeatures?.autoDetectedBox ?: NormalizedCropRect(0.10f, 0.10f, 0.90f, 0.90f)
+        }
         SubjectCropDialog(
             uri = queryUri!!,
-            initialCrop = queryCrop,
+            initialCrop = suggestedCrop,
             engine = engine,
             onDismiss = { showCropDialog = false },
             onConfirm = { newCrop ->

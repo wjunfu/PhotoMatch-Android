@@ -610,8 +610,9 @@ object ScannerEngine {
         val n = w * h
         if (n == 0 || filter == ScanFilter.ORIGINAL) return src.copyOf()
 
-        // Step 1: Fast downscaled local bright-paper illumination map with morphological closing
-        val ds = max(1, min(w, h) / 48)
+        // Step 1: Dual-scale local bright-paper illumination envelope (fine kills sharp phone/hand shadows;
+        // broad kills uneven overhead lamp falloff without leaving halos around bold headers)
+        val ds = max(1, min(w, h) / 56)
         val sw = max(4, (w + ds - 1) / ds)
         val sh = max(4, (h + ds - 1) / ds)
         val bgR = FloatArray(sw * sh)
@@ -647,16 +648,69 @@ object ScannerEngine {
                 bgB[idx] = maxB.toFloat()
             }
         }
-        dilateMaxSeparable(bgR, sw, sh, radius = 4)
-        dilateMaxSeparable(bgG, sw, sh, radius = 4)
-        dilateMaxSeparable(bgB, sw, sh, radius = 4)
-        boxBlurSeparable(bgR, sw, sh, radius = 4)
-        boxBlurSeparable(bgG, sw, sh, radius = 4)
-        boxBlurSeparable(bgB, sw, sh, radius = 4)
+        val broadR = bgR.copyOf(); val broadG = bgG.copyOf(); val broadB = bgB.copyOf()
+        // Fine local envelope (radius 2) catches steep phone shadow edges tightly
+        dilateMaxSeparable(bgR, sw, sh, radius = 2)
+        dilateMaxSeparable(bgG, sw, sh, radius = 2)
+        dilateMaxSeparable(bgB, sw, sh, radius = 2)
+        boxBlurSeparable(bgR, sw, sh, radius = 2)
+        boxBlurSeparable(bgG, sw, sh, radius = 2)
+        boxBlurSeparable(bgB, sw, sh, radius = 2)
+        // Broad envelope (radius 5) prevents dark logos/headers from pulling down local paper white
+        dilateMaxSeparable(broadR, sw, sh, radius = 5)
+        dilateMaxSeparable(broadG, sw, sh, radius = 5)
+        dilateMaxSeparable(broadB, sw, sh, radius = 5)
+        boxBlurSeparable(broadR, sw, sh, radius = 5)
+        boxBlurSeparable(broadG, sw, sh, radius = 5)
+        boxBlurSeparable(broadB, sw, sh, radius = 5)
+        for (i in bgR.indices) {
+            // Favor fine envelope in shadows, while never dipping far below broad paper envelope
+            bgR[i] = max(bgR[i], broadR[i] * 0.86f) * 0.65f + broadR[i] * 0.35f
+            bgG[i] = max(bgG[i], broadG[i] * 0.86f) * 0.65f + broadG[i] * 0.35f
+            bgB[i] = max(bgB[i], broadB[i] * 0.86f) * 0.65f + broadB[i] * 0.35f
+        }
 
         val out = IntArray(n)
         when (filter) {
             ScanFilter.HD_CONTRACT -> {
+                // Quick paper-white calibration so slightly dim/yellow normalized paper snaps cleanly to pure 255 white
+                val lumaHist = IntArray(256)
+                val sampleStep = max(1, min(w, h) / 64)
+                var sy = 0
+                while (sy < h) {
+                    val row = sy * w
+                    val fy = (sy.toFloat() / ds).coerceIn(0f, (sh - 1).toFloat())
+                    val y0 = fy.toInt(); val y1 = min(sh - 1, y0 + 1); val ty = fy - y0
+                    var sx = 0
+                    while (sx < w) {
+                        val fx = (sx.toFloat() / ds).coerceIn(0f, (sw - 1).toFloat())
+                        val x0 = fx.toInt(); val x1 = min(sw - 1, x0 + 1); val tx = fx - x0
+                        val br = bilerp(bgR, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
+                        val bg = bilerp(bgG, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
+                        val bb = bilerp(bgB, sw, x0, y0, x1, y1, tx, ty).coerceAtLeast(48f)
+                        val px = src[row + sx]
+                        val nr = (((px ushr 16) and 0xFF) * 255f / br).coerceIn(0f, 255f)
+                        val ng = (((px ushr 8) and 0xFF) * 255f / bg).coerceIn(0f, 255f)
+                        val nb = ((px and 0xFF) * 255f / bb).coerceIn(0f, 255f)
+                        val lum = (0.299f * nr + 0.587f * ng + 0.114f * nb).toInt().coerceIn(0, 255)
+                        lumaHist[lum]++
+                        sx += sampleStep
+                    }
+                    sy += sampleStep
+                }
+                val totalSamp = lumaHist.sum().coerceAtLeast(1)
+                var acc = 0
+                var paperWhite = 244f
+                val targetP85 = (totalSamp * 0.85f).toInt()
+                for (v in 0..255) {
+                    acc += lumaHist[v]
+                    if (acc >= targetP85) {
+                        paperWhite = v.toFloat().coerceIn(232f, 248f)
+                        break
+                    }
+                }
+                val pureWhiteCut = (paperWhite - 4f).coerceIn(232f, 244f)
+
                 for (y in 0 until h) {
                     val row = y * w
                     val fy = (y.toFloat() / ds).coerceIn(0f, (sh - 1).toFloat())
@@ -679,39 +733,46 @@ object ScannerEngine {
                         val chroma = maxC - minC
                         val luma = 0.299f * nr + 0.587f * ng + 0.114f * nb
 
-                        // Pure spotless paper white for low-chroma background >= 238
-                        if (luma >= 238f && chroma < 14f) {
+                        // Spotless scanner-grade pure paper white for neutral background (preserves thin table lines!)
+                        if (luma >= pureWhiteCut && chroma < 11f) {
                             out[row + x] = 0xFFFFFFFF.toInt()
                             continue
                         }
 
-                        // Non-linear laser-black ink darkening curve for small printed text & table lines
-                        val t = ((luma - 34f) / (242f - 34f)).coerceIn(0f, 1f)
-                        val darkLuma = t.toDouble().pow(2.75).toFloat() * 255f
+                        // Laser-black small-text darkening curve anchored at calibrated paperWhite
+                        val t = ((luma - 32f) / max(120f, paperWhite - 32f)).coerceIn(0f, 1f)
+                        val darkLuma = t.toDouble().pow(3.10).toFloat() * 255f
 
-                        // Smooth hue-preserving color weight (0 = pure neutral text, 1 = vivid seal or product photo)
-                        val colorW = ((chroma - 14f) / 26f).coerceIn(0f, 1f)
+                        // True crimson/pink company seal ONLY: R >> G and G close to B (excludes warm brown/tan wood photos!)
+                        val gbDiff = max(0f, ng - nb)
+                        val isRedSeal = (nr - ng >= 10f) && (nr - nb >= 12f) &&
+                            ((nr - ng) >= 1.85f * gbDiff) && (ng - nb <= 14f)
+
+                        // Smooth hue-preserving color weight (lower threshold for faint red seals, stricter for neutral paper)
+                        val colorW = if (isRedSeal) {
+                            ((chroma - 9f) / 18f).coerceIn(0f, 1f)
+                        } else {
+                            ((chroma - 14f) / 24f).coerceIn(0f, 1f)
+                        }
                         if (colorW <= 0.01f) {
                             val v = darkLuma.roundToInt().coerceIn(0, 255)
                             out[row + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
                         } else {
-                            // Detect true crimson/pink company seal (R >> G & R >> B, with G close to B — NOT warm brown wood!)
-                            val isRedSeal = (nr - ng >= 12f) && (nr - nb >= 12f) && (abs(ng - nb) <= 22f)
                             val cr: Float
                             val cg: Float
                             val cb: Float
                             if (isRedSeal) {
-                                val sealAmt = ((nr - min(ng, nb)) / 48f).coerceIn(0f, 1f)
-                                cr = (nr * (1f - 0.10f * sealAmt)).coerceIn(0f, 255f)
-                                cg = (ng * (1f - 0.62f * sealAmt)).coerceIn(0f, 255f)
-                                cb = (nb * (1f - 0.62f * sealAmt)).coerceIn(0f, 255f)
+                                val sealAmt = ((nr - min(ng, nb)) / 38f).coerceIn(0f, 1f)
+                                cr = (nr * (1f - 0.06f * sealAmt)).coerceIn(0f, 255f)
+                                cg = (ng * (1f - 0.68f * sealAmt)).coerceIn(0f, 255f)
+                                cb = (nb * (1f - 0.68f * sealAmt)).coerceIn(0f, 255f)
                             } else {
-                                // Embedded product photo / chart / blue signature: preserve natural color with clean contrast
+                                // Embedded wood/furniture product photo or blue ink signature: natural vivid color
                                 val avg = (nr + ng + nb) / 3f
-                                val sat = 1.18f
-                                cr = ((avg + (nr - avg) * sat - 128f) * 1.12f + 125f).coerceIn(0f, 255f)
-                                cg = ((avg + (ng - avg) * sat - 128f) * 1.12f + 125f).coerceIn(0f, 255f)
-                                cb = ((avg + (nb - avg) * sat - 128f) * 1.12f + 125f).coerceIn(0f, 255f)
+                                val sat = 1.16f
+                                cr = ((avg + (nr - avg) * sat - 128f) * 1.10f + 126f).coerceIn(0f, 255f)
+                                cg = ((avg + (ng - avg) * sat - 128f) * 1.10f + 126f).coerceIn(0f, 255f)
+                                cb = ((avg + (nb - avg) * sat - 128f) * 1.10f + 126f).coerceIn(0f, 255f)
                             }
                             val fr = (darkLuma + (cr - darkLuma) * colorW).roundToInt().coerceIn(0, 255)
                             val fg = (darkLuma + (cg - darkLuma) * colorW).roundToInt().coerceIn(0, 255)
@@ -720,8 +781,8 @@ object ScannerEngine {
                         }
                     }
                 }
-                // Subtle 3x3 Unsharp Mask so 9pt contract strokes look laser-printed crisp
-                return applyUnsharpMask3x3(out, w, h, amount = 0.45f)
+                // Crisp 3x3 Unsharp Mask so fine 9pt strokes read like a flatbed scanner
+                return applyUnsharpMask3x3(out, w, h, amount = 0.55f)
             }
 
             ScanFilter.BW_PRINT -> {
@@ -744,10 +805,11 @@ object ScannerEngine {
                         val luma = 0.299f * r + 0.587f * g + 0.114f * b
                         val norm = (luma * 255f / bgLuma).coerceIn(0f, 255f)
 
-                        val bw = ((norm - 150f) / (215f - 150f) * 255f).roundToInt().coerceIn(0, 255)
+                        val bw = ((norm - 146f) / (212f - 146f) * 255f).roundToInt().coerceIn(0, 255)
                         out[row + x] = (0xFF shl 24) or (bw shl 16) or (bw shl 8) or bw
                     }
                 }
+                return applyUnsharpMask3x3(out, w, h, amount = 0.40f)
             }
 
             ScanFilter.ERASE_COLOR_INK -> {
